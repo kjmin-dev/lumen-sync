@@ -1,0 +1,56 @@
+min_version = "2026.10.0"
+
+[tools]
+node = "26.13.1"
+pnpm = "12.19.0"
+rust = { version = "1.100.0", components = "rustfmt,clippy" }
+actionlint = "1.7.12"
+shellcheck = "0.11.0"
+
+[tasks.install]
+description = "Install JavaScript workspace dependencies"
+run = "pnpm install"
+sources = [
+  "package.json",
+  "pnpm-lock.yaml",
+  "pnpm-workspace.yaml",
+  "packages/*/package.json",
+  "apps/*/package.json",
+]
+outputs = { auto = true }
+
+[tasks.fmt]
+description = "Format Rust and TypeScript sources"
+depends = ["install"]
+run = ["cargo fmt --all", "pnpm exec oxlint --fix", "pnpm exec oxfmt"]
+
+[tasks."check:docs"]
+description = "Verify relative Markdown links and heading anchors"
+run = "node scripts/docs-links.mjs"
+
+[tasks."check:workflows"]
+description = "Validate GitHub Actions workflows with actionlint"
+run = "actionlint"
+
+[tasks."check:js"]
+description = "Format-check, lint, type-check, test, and build TypeScript packages and console"
+depends = ["install"]
+run = [
+  "pnpm exec oxfmt --check",
+  "pnpm exec oxlint --deny-warnings --report-unused-disable-directives-severity=error",
+  "pnpm --recursive --if-present run build",
+  "pnpm --recursive --if-present run typecheck",
+  "pnpm exec vitest run",
+]
+
+[tasks."check:rust"]
+description = "Format-check, Clippy-check, and test all Rust crates"
+run = [
+  "cargo fmt --all -- --check",
+  "cargo clippy --all-targets -- -D warnings",
+  "cargo test --workspace",
+]
+
+[tasks.check]
+description = "Run every check enforced in CI"
+depends = ["check:docs", "check:workflows", "check:js", "check:rust"]

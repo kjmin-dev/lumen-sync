@@ -1,0 +1,33 @@
+# Lumen Sync
+
+[English](README.md)
+
+별도의 무거운 PostgreSQL 논리 복제 클러스터나 상용 클라우드 종속 없이 SQLite와 엣지 런타임 위에서 동작하는 로컬 퍼스트(Local-First) 델타 동기화 · 서버 권위형 Mutator · 바이너리 Presence 엔진입니다.
+
+클라이언트는 오프라인 상태에서도 즉시 낙관적(Optimistic) 쓰기를 반영하고 큐에 보관하며, 서버(`lumen-sync-server` 단일 바이너리 또는 Cloudflare Durable Objects 코디네이터)는 클라이언트별 단조 증가 `last_mutation_id` 워터마크와 경계 설정된 Hybrid Logical Clock(HLC)으로 중복 재전송을 제거하고 비즈니스 불변식을 검증합니다.
+
+- [설계 문서](docs/design.md) — 순수 CRDT 및 Postgres 논리 복제 대비 설계 판정, HLC 드리프트 상한, `LS` 바이너리 프레임 명세, 리베이스 불변식
+- [로드맵 및 검증 기준](ROADMAP.md) — 마일스톤 완료 조건과 수렴 테스트 게이트
+- [작업 규칙](AGENTS.md) — 크레이트·패키지 경계 및 `mise` 명령어
+
+## 구성
+
+| 경로                       | 스택                                               | 역할                                                                              |
+| -------------------------- | -------------------------------------------------- | --------------------------------------------------------------------------------- |
+| `crates/lumen-sync-core`   | Rust 1.100, SQLite WAL                             | HLC 시계, `LS` 바이너리 프레임 코덱, 멱등성 워터마크 기반 `SqliteAuthorityEngine` |
+| `crates/lumen-sync-server` | Rust 1.100, Hyper, Tokio                           | 독립 실행형 동기화 데몬 (`lumen-sync-server`)                                     |
+| `packages/core`            | TypeScript 7.1 (`tsrs`)                            | `@lumen-sync/core` 낙관적 `SyncEngine`, 권위 리베이스 상태 머신, `PresenceRoom`   |
+| `packages/react`           | React 19, TypeScript 7.1                           | `@lumen-sync/react` 훅 (`SyncProvider`, `useQuery`, `useMutate`, `useSyncStatus`) |
+| `apps/console`             | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core` | 분할 화면 네트워크 파티션 · 리베이스 시뮬레이션 콘솔                              |
+
+## 시작하기
+
+```sh
+mise trust
+mise install
+mise run check
+```
+
+## 라이선스
+
+[MIT](LICENSE)

@@ -1,0 +1,21 @@
+# Contributing to Lumen Sync
+
+## Prerequisites
+
+Install [mise](https://mise.jdx.dev), then install the pinned toolchains:
+
+```sh
+mise trust
+mise install
+```
+
+## Verification before submitting a pull request
+
+Run the full check suite enforced by CI:
+
+```sh
+mise run fmt
+mise run check
+```
+
+Read [AGENTS.md](AGENTS.md) and [docs/design.md](docs/design.md) before modifying HLC ordering, watermark transactions, or `SyncFrame` wire tags.

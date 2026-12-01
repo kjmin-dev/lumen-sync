@@ -1,0 +1,32 @@
+{
+  "name": "lumen-sync-monorepo",
+  "private": true,
+  "description": "Zero-infrastructure local-first delta sync, server-authoritative mutators, and binary presence engine over SQLite and the edge.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kjmin-dev/lumen-sync.git"
+  },
+  "type": "module",
+  "scripts": {
+    "build": "pnpm --recursive --if-present run build",
+    "typecheck": "pnpm --recursive --if-present run typecheck",
+    "test": "vitest run",
+    "lint": "oxlint --deny-warnings --report-unused-disable-directives-severity=error",
+    "fmt": "oxfmt",
+    "fmt:check": "oxfmt --check",
+    "dev:console": "pnpm --filter @lumen-sync/console dev"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "oxfmt": "0.78.0",
+    "oxlint": "1.93.0",
+    "tsrs": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  },
+  "engines": {
+    "node": ">=26"
+  },
+  "packageManager": "pnpm@12.19.0"
+}

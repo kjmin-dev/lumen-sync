@@ -1,0 +1,14 @@
+/target/
+/node_modules/
+/packages/*/node_modules/
+/apps/*/node_modules/
+/packages/*/dist/
+/apps/*/dist/
+/.mise/
+/mise.local.toml
+*.tsbuildinfo
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
+coverage/
