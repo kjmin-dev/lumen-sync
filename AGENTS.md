@@ -4,19 +4,19 @@
 
 ## Directory map
 
-| Path                       | Ownership                                                                                                                              |
-| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| `crates/lumen-sync-core`   | `Hlc`, `SyncFrame` binary codec, and `SqliteAuthorityEngine`. Deterministic and synchronous; network transports stay out of this crate |
-| `crates/lumen-sync-server` | Tokio + Hyper HTTP/frame sync daemon wrapping `SqliteAuthorityEngine`                                                                  |
-| `packages/core`            | `@lumen-sync/core`: `SyncEngine` rebase projection, `HlcClock`, `PresenceRoom`, `LS` codec, `HttpSyncTransport`, and `syncOnce`        |
-| `packages/react`           | `@lumen-sync/react`: `useSyncExternalStore` bindings with referentially stable query snapshots                                         |
-| `apps/console`             | `@lumen-sync/console`: split-screen network partition and rebase playground                                                            |
-| `fixtures/wire`            | Byte-exact `LS` frames checked by both the Rust and TypeScript codecs                                                                  |
-| `docs/design.md`           | Canonical consistency model, wire protocol, and authority storage rules                                                                |
+| Path                       | Ownership                                                                                                                                              |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `crates/lumen-sync-core`   | `Hlc`, `SyncFrame` binary codec, and `SqliteAuthorityEngine`. Deterministic and synchronous; network transports stay out of this crate                 |
+| `crates/lumen-sync-server` | Tokio + Hyper daemon wrapping `SqliteAuthorityEngine`: `POST /v1/sync`, the `GET /v1/ws` session, limits, auth, and graceful shutdown                  |
+| `packages/core`            | `@lumen-sync/core`: `SyncEngine` rebase projection, `HlcClock`, `PresenceRoom`, `LS` codec, `HttpSyncTransport`, `syncOnce`, and `WebSocketSyncClient` |
+| `packages/react`           | `@lumen-sync/react`: `useSyncExternalStore` bindings with referentially stable query snapshots, plus `useConnection`                                   |
+| `apps/console`             | `@lumen-sync/console`: split-screen network partition and rebase playground                                                                            |
+| `fixtures/wire`            | Byte-exact `LS` frames checked by both the Rust and TypeScript codecs                                                                                  |
+| `docs/design.md`           | Canonical consistency model, wire protocol, and authority storage rules                                                                                |
 
 ## Engineering invariants
 
-1. **Separated base and optimistic layers.** `SyncEngine` never mutates `baseTables` from local client writes; `baseTables` moves exclusively on authoritative `rebase` bundles, and projected views replay unacknowledged `pending` mutations in `mutationId` order.
+1. **Separated base and optimistic layers.** `SyncEngine` never mutates `baseTables` from local client writes; `baseTables` moves exclusively on authoritative `rebase` bundles, and projected views replay unacknowledged `pending` mutations in `mutationId` order. Pending mutations retire only on a complete pull page (`hasMore` false), never on `pushAck` or a partial page.
 2. **Idempotent, gap-free push commits.** `SqliteAuthorityEngine::apply_push` advances `client_watermarks` and `sync_meta.server_version` inside the same SQLite transaction as `sync_rows` mutations. Any retried mutation with `mutation_id <= last_mutation_id` is skipped without side effects; the next new mutation must be exactly `last_mutation_id + 1`, and any rejection rolls back the whole batch, including the authority clock.
 3. **Order-independent field-level LWW.** Conflicts resolve per field on the full `(wall_ms, logical, node_id)` HLC order, and delete tombstones that writes older than the delete cannot cross. The stored result must depend only on the set of accepted mutations, never on push order (see `docs/design.md` §5).
 4. **Bounded clock drift.** Remote HLC wall timestamps exceeding `physical_now_ms + max_drift_ms` are rejected before entering authority storage, preventing a rogue client clock from pinning LWW winners into the future.
