@@ -5,18 +5,18 @@ import { defineConfig } from 'vite';
 /** `lumen-sync-server` address; override with `LUMEN_SYNC_SERVER=http://host:port pnpm dev:console`. */
 const authority = process.env['LUMEN_SYNC_SERVER'] ?? 'http://127.0.0.1:4480';
 
+/**
+ * `/v1` carries both `POST /v1/sync` and the `GET /v1/ws` upgrade. The `Host` header is passed
+ * through unchanged (no `changeOrigin`), so the authority sees a same-origin request and needs no
+ * `--cors-origin` for the dev console.
+ */
+const proxy = {
+  '/v1': { target: authority, ws: true },
+  '/healthz': authority,
+};
+
 export default defineConfig({
   plugins: [react(), tailwindcss()],
-  server: {
-    proxy: {
-      '/v1': authority,
-      '/healthz': authority,
-    },
-  },
-  preview: {
-    proxy: {
-      '/v1': authority,
-      '/healthz': authority,
-    },
-  },
+  server: { proxy },
+  preview: { proxy },
 });
