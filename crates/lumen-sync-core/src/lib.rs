@@ -1,13 +1,19 @@
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::path::Path;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use thiserror::Error;
 
 pub const FRAME_MAGIC: [u8; 2] = *b"LS";
 pub const FRAME_VERSION: u8 = 1;
+pub const FRAME_HEADER_LEN: usize = 8;
+
+/// `PRAGMA user_version` written by [`SqliteAuthorityEngine`]. Databases carrying any other
+/// version are refused instead of being reinterpreted.
+pub const SCHEMA_VERSION: i64 = 1;
 
 #[derive(Debug, Error)]
 pub enum SyncError {
@@ -17,14 +23,49 @@ pub enum SyncError {
     LogicalOverflow,
     #[error("invalid binary frame: {0}")]
     InvalidFrame(&'static str),
+    #[error("invalid push: {0}")]
+    InvalidPush(String),
+    #[error(
+        "mutation gap for client `{client_id}`: expected mutation_id {expected}, received {received}"
+    )]
+    MutationGap {
+        client_id: String,
+        expected: u64,
+        received: u64,
+    },
+    #[error("corrupt authority row: {0}")]
+    CorruptRow(String),
+    #[error("unsupported authority schema version {found} (expected {expected})")]
+    UnsupportedSchema { found: i64, expected: i64 },
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
 }
 
+impl SyncError {
+    /// Stable machine-readable error code, shared with the TypeScript transport.
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::ClockDriftExceeded { .. } => "clock_drift_exceeded",
+            Self::LogicalOverflow => "logical_overflow",
+            Self::InvalidFrame(_) => "invalid_frame",
+            Self::InvalidPush(_) => "invalid_push",
+            Self::MutationGap { .. } => "mutation_gap",
+            Self::CorruptRow(_) => "corrupt_row",
+            Self::UnsupportedSchema { .. } => "unsupported_schema",
+            Self::Sqlite(_) => "storage",
+            Self::Json(_) => "invalid_json",
+        }
+    }
+}
+
 /// Hybrid Logical Clock combining 48-bit physical UTC milliseconds, 16-bit logical counter, and node ID.
+///
+/// Ordering is total: `(wall_ms, logical, node_id)`. The node ID is the final tie-break, so every
+/// replica must use a distinct `node_id` for concurrent writes to resolve deterministically.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Hlc {
     pub wall_ms: u64,
     pub logical: u16,
@@ -55,6 +96,8 @@ impl Hlc {
         }
     }
 
+    /// Packs wall time and logical counter into one integer. The node ID is not included, so the
+    /// packed value is not a total order; compare [`Hlc`] values directly for conflict resolution.
     pub const fn pack_u64(&self) -> u64 {
         (self.wall_ms << 16) | (self.logical as u64)
     }
@@ -85,7 +128,7 @@ impl Hlc {
         physical_now_ms: u64,
         max_drift_ms: u64,
     ) -> Result<Self, SyncError> {
-        if remote.wall_ms > physical_now_ms + max_drift_ms {
+        if remote.wall_ms > physical_now_ms.saturating_add(max_drift_ms) {
             return Err(SyncError::ClockDriftExceeded {
                 drift_ms: remote.wall_ms - physical_now_ms,
                 max_drift_ms,
@@ -118,27 +161,34 @@ impl Hlc {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MutationEnvelope {
     pub client_id: String,
+    /// Strictly contiguous per client, starting at 1.
     pub mutation_id: u64,
     pub table: String,
     pub row_id: String,
     pub hlc: Hlc,
-    /// `None` deletes the row (tombstone); `Some(object)` upserts fields.
+    /// `None` deletes the row (tombstone); `Some(object)` upserts the listed fields. Field values
+    /// must be JSON scalars (string, number, boolean, or null).
     pub patch: Option<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DeltaRecord {
     pub server_version: u64,
     pub table: String,
     pub row_id: String,
-    pub hlc_packed: u64,
+    /// Newest clock that changed the row (latest accepted upsert or delete).
+    pub hlc: Hlc,
     pub deleted: bool,
+    /// Full visible row (`{}` when deleted).
     pub data: Value,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PushReceipt {
     pub server_version: u64,
     pub last_mutation_id: u64,
@@ -147,6 +197,7 @@ pub struct PushReceipt {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PresenceState {
     pub room: String,
     pub client_id: String,
@@ -156,9 +207,14 @@ pub struct PresenceState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum SyncFrame {
     Push {
+        client_id: String,
         mutations: Vec<MutationEnvelope>,
     },
     PushAck {
@@ -185,7 +241,7 @@ pub enum SyncFrame {
 }
 
 impl SyncFrame {
-    const fn tag(&self) -> u8 {
+    pub const fn tag(&self) -> u8 {
         match self {
             Self::Push { .. } => 1,
             Self::PushAck { .. } => 2,
@@ -197,12 +253,13 @@ impl SyncFrame {
         }
     }
 
-    /// Encodes frame with `LS` magic, protocol version, frame tag, big-endian u32 length, and payload.
+    /// Encodes frame with `LS` magic, protocol version, frame tag, big-endian u32 length, and a
+    /// UTF-8 JSON payload.
     pub fn encode(&self) -> Result<Vec<u8>, SyncError> {
         let body = serde_json::to_vec(self)?;
         let len =
             u32::try_from(body.len()).map_err(|_| SyncError::InvalidFrame("payload > 4GiB"))?;
-        let mut buf = Vec::with_capacity(8 + body.len());
+        let mut buf = Vec::with_capacity(FRAME_HEADER_LEN + body.len());
         buf.extend_from_slice(&FRAME_MAGIC);
         buf.push(FRAME_VERSION);
         buf.push(self.tag());
@@ -212,7 +269,7 @@ impl SyncFrame {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, SyncError> {
-        if bytes.len() < 8 {
+        if bytes.len() < FRAME_HEADER_LEN {
             return Err(SyncError::InvalidFrame("frame shorter than 8-byte header"));
         }
         if bytes[0..2] != FRAME_MAGIC {
@@ -222,15 +279,133 @@ impl SyncFrame {
             return Err(SyncError::InvalidFrame("unsupported frame version"));
         }
         let expected_len = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
-        if bytes.len() != 8 + expected_len {
+        if bytes.len() != FRAME_HEADER_LEN + expected_len {
             return Err(SyncError::InvalidFrame("payload length mismatch"));
         }
-        let decoded: Self = serde_json::from_slice(&bytes[8..])?;
+        let decoded: Self = serde_json::from_slice(&bytes[FRAME_HEADER_LEN..])?;
         if decoded.tag() != bytes[3] {
             return Err(SyncError::InvalidFrame("frame tag mismatch"));
         }
         Ok(decoded)
     }
+}
+
+/// Per-row conflict-resolution clocks persisted next to the visible row data.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RowClocks {
+    /// Clock of the write that currently owns each visible field.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    fields: BTreeMap<String, Hlc>,
+    /// Newest accepted upsert.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    upserted: Option<Hlc>,
+    /// Newest accepted delete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tombstone: Option<Hlc>,
+}
+
+/// Field-level Last-Write-Wins register set with delete tombstones.
+///
+/// Every operation is resolved by comparing full [`Hlc`] values, so the final state depends only
+/// on the set of accepted operations, never on their arrival order:
+///
+/// - an upsert older than (or equal to) the tombstone is ignored entirely;
+/// - each upserted field wins only if its clock is newer than the field's current clock;
+/// - a delete newer than the tombstone drops every field written before it, while fields written
+///   after it survive and keep the row visible.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct RowState {
+    data: Map<String, Value>,
+    clocks: RowClocks,
+}
+
+impl RowState {
+    fn is_deleted(&self) -> bool {
+        match (&self.clocks.tombstone, &self.clocks.upserted) {
+            (None, _) => false,
+            (Some(_), None) => true,
+            (Some(tombstone), Some(upserted)) => upserted < tombstone,
+        }
+    }
+
+    fn row_hlc(&self) -> Option<&Hlc> {
+        match (&self.clocks.upserted, &self.clocks.tombstone) {
+            (Some(u), Some(t)) => Some(u.max(t)),
+            (Some(h), None) | (None, Some(h)) => Some(h),
+            (None, None) => None,
+        }
+    }
+
+    fn apply_upsert(&mut self, patch: &Map<String, Value>, hlc: &Hlc) -> bool {
+        if self.clocks.tombstone.as_ref().is_some_and(|t| hlc <= t) {
+            return false;
+        }
+        let mut changed = false;
+        if self.clocks.upserted.as_ref().is_none_or(|u| hlc > u) {
+            self.clocks.upserted = Some(hlc.clone());
+            changed = true;
+        }
+        for (field, value) in patch {
+            if self.clocks.fields.get(field).is_none_or(|c| hlc > c) {
+                self.data.insert(field.clone(), value.clone());
+                self.clocks.fields.insert(field.clone(), hlc.clone());
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn apply_delete(&mut self, hlc: &Hlc) -> bool {
+        if self.clocks.tombstone.as_ref().is_some_and(|t| hlc <= t) {
+            return false;
+        }
+        self.clocks.tombstone = Some(hlc.clone());
+        let data = &mut self.data;
+        self.clocks.fields.retain(|field, clock| {
+            let keep = &*clock > hlc;
+            if !keep {
+                data.remove(field);
+            }
+            keep
+        });
+        true
+    }
+}
+
+fn validate_push(client_id: &str, mutations: &[MutationEnvelope]) -> Result<(), SyncError> {
+    if client_id.is_empty() {
+        return Err(SyncError::InvalidPush(
+            "client_id must not be empty".to_owned(),
+        ));
+    }
+    for m in mutations {
+        let fail = |reason: &str| {
+            Err(SyncError::InvalidPush(format!(
+                "mutation {}: {reason}",
+                m.mutation_id
+            )))
+        };
+        if m.client_id != client_id {
+            return fail("client_id does not match the push frame");
+        }
+        if m.mutation_id == 0 {
+            return fail("mutation_id must start at 1");
+        }
+        if m.table.is_empty() || m.row_id.is_empty() {
+            return fail("table and row_id must not be empty");
+        }
+        match &m.patch {
+            None => {}
+            Some(Value::Object(fields)) => {
+                if fields.values().any(|v| v.is_array() || v.is_object()) {
+                    return fail("patch values must be string, number, boolean, or null");
+                }
+            }
+            Some(_) => return fail("patch must be a JSON object or null"),
+        }
+    }
+    Ok(())
 }
 
 pub struct SqliteAuthorityEngine {
@@ -245,56 +420,24 @@ impl SqliteAuthorityEngine {
         node_id: u32,
         max_drift_ms: u64,
     ) -> Result<Self, SyncError> {
-        let conn = Connection::open(path)?;
-        let engine = Self {
-            conn,
-            clock: Hlc::new(0, 0, node_id),
-            max_drift_ms,
-        };
-        engine.init_schema()?;
-        Ok(engine)
+        Self::with_connection(Connection::open(path)?, node_id, max_drift_ms)
     }
 
     pub fn open_in_memory(node_id: u32, max_drift_ms: u64) -> Result<Self, SyncError> {
-        let conn = Connection::open_in_memory()?;
-        let engine = Self {
+        Self::with_connection(Connection::open_in_memory()?, node_id, max_drift_ms)
+    }
+
+    fn with_connection(
+        mut conn: Connection,
+        node_id: u32,
+        max_drift_ms: u64,
+    ) -> Result<Self, SyncError> {
+        init_schema(&mut conn)?;
+        Ok(Self {
             conn,
             clock: Hlc::new(0, 0, node_id),
             max_drift_ms,
-        };
-        engine.init_schema()?;
-        Ok(engine)
-    }
-
-    fn init_schema(&self) -> Result<(), SyncError> {
-        self.conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-
-             CREATE TABLE IF NOT EXISTS sync_meta (
-                 id INTEGER PRIMARY KEY CHECK (id = 1),
-                 server_version INTEGER NOT NULL
-             );
-             INSERT OR IGNORE INTO sync_meta (id, server_version) VALUES (1, 0);
-
-             CREATE TABLE IF NOT EXISTS client_watermarks (
-                 client_id TEXT PRIMARY KEY,
-                 last_mutation_id INTEGER NOT NULL
-             );
-
-             CREATE TABLE IF NOT EXISTS sync_rows (
-                 table_name TEXT NOT NULL,
-                 row_id TEXT NOT NULL,
-                 server_version INTEGER NOT NULL,
-                 hlc_packed INTEGER NOT NULL,
-                 deleted INTEGER NOT NULL DEFAULT 0,
-                 data_json TEXT NOT NULL,
-                 PRIMARY KEY (table_name, row_id)
-             );
-
-             CREATE INDEX IF NOT EXISTS idx_sync_rows_version ON sync_rows(server_version);",
-        )?;
-        Ok(())
+        })
     }
 
     pub fn current_version(&self) -> Result<u64, SyncError> {
@@ -318,30 +461,27 @@ impl SqliteAuthorityEngine {
         Ok(v.unwrap_or(0) as u64)
     }
 
-    /// Applies a batch of client mutations atomically, enforcing monotonic per-client idempotency
-    /// and field-level HLC Last-Write-Wins merging.
+    /// Applies a batch of client mutations atomically, enforcing contiguous per-client idempotency
+    /// watermarks and field-level HLC Last-Write-Wins merging.
+    ///
+    /// Mutations at or below the client's watermark are skipped as retries. The next new mutation
+    /// must carry exactly `watermark + 1`; a gap rejects the whole batch with
+    /// [`SyncError::MutationGap`]. Any error rolls back every row, watermark, version, and clock
+    /// change made by the batch.
     pub fn apply_push(
         &mut self,
         client_id: &str,
         mutations: &[MutationEnvelope],
         physical_now_ms: u64,
     ) -> Result<PushReceipt, SyncError> {
+        validate_push(client_id, mutations)?;
+
         let tx = self.conn.transaction()?;
-        let mut last_seen: u64 = tx
-            .query_row(
-                "SELECT last_mutation_id FROM client_watermarks WHERE client_id = ?1",
-                params![client_id],
-                |r| r.get::<_, i64>(0),
-            )
-            .optional()?
-            .unwrap_or(0) as u64;
-
-        let mut server_version: u64 = tx.query_row(
-            "SELECT server_version FROM sync_meta WHERE id = 1",
-            [],
-            |r| r.get::<_, i64>(0),
-        )? as u64;
-
+        let initial_watermark = read_watermark(&tx, client_id)?;
+        let initial_version = read_version(&tx)?;
+        let mut last_seen = initial_watermark;
+        let mut server_version = initial_version;
+        let mut clock = self.clock.clone();
         let mut applied_count = 0_u32;
         let mut deduplicated_count = 0_u32;
 
@@ -350,70 +490,50 @@ impl SqliteAuthorityEngine {
                 deduplicated_count += 1;
                 continue;
             }
-            self.clock = self
-                .clock
-                .observe_remote(&m.hlc, physical_now_ms, self.max_drift_ms)?;
-            let incoming_packed = m.hlc.pack_u64();
+            if m.mutation_id != last_seen + 1 {
+                return Err(SyncError::MutationGap {
+                    client_id: client_id.to_owned(),
+                    expected: last_seen + 1,
+                    received: m.mutation_id,
+                });
+            }
+            clock = clock.observe_remote(&m.hlc, physical_now_ms, self.max_drift_ms)?;
 
-            let existing: Option<(i64, String)> = tx
-                .query_row(
-                    "SELECT hlc_packed, data_json FROM sync_rows WHERE table_name = ?1 AND row_id = ?2",
-                    params![m.table, m.row_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-
-            server_version += 1;
-
-            let (deleted, merged_json, winning_hlc) = match (&m.patch, existing) {
-                (None, Some((prev_hlc, prev_data))) if (prev_hlc as u64) > incoming_packed => {
-                    (0, prev_data, prev_hlc as u64)
+            let mut row = read_row(&tx, &m.table, &m.row_id)?.unwrap_or_default();
+            let changed = match &m.patch {
+                None => row.apply_delete(&m.hlc),
+                Some(Value::Object(fields)) => row.apply_upsert(fields, &m.hlc),
+                Some(_) => {
+                    return Err(SyncError::InvalidPush(format!(
+                        "mutation {}: patch must be a JSON object or null",
+                        m.mutation_id
+                    )));
                 }
-                (None, _) => (1, "{}".to_owned(), incoming_packed),
-                (Some(patch_val), Some((prev_hlc, prev_data))) => {
-                    let mut base: Value = serde_json::from_str(&prev_data)?;
-                    if incoming_packed >= (prev_hlc as u64) {
-                        merge_json_objects(&mut base, patch_val);
-                        (0, serde_json::to_string(&base)?, incoming_packed)
-                    } else {
-                        (0, prev_data, prev_hlc as u64)
-                    }
-                }
-                (Some(patch_val), None) => (0, serde_json::to_string(patch_val)?, incoming_packed),
             };
-
-            tx.execute(
-                "INSERT INTO sync_rows (table_name, row_id, server_version, hlc_packed, deleted, data_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(table_name, row_id) DO UPDATE SET
-                     server_version = excluded.server_version,
-                     hlc_packed = excluded.hlc_packed,
-                     deleted = excluded.deleted,
-                     data_json = excluded.data_json",
-                params![
-                    m.table,
-                    m.row_id,
-                    server_version as i64,
-                    winning_hlc as i64,
-                    deleted,
-                    merged_json,
-                ],
-            )?;
+            if changed {
+                server_version += 1;
+                write_row(&tx, &m.table, &m.row_id, server_version, &row)?;
+            }
 
             last_seen = m.mutation_id;
             applied_count += 1;
         }
 
-        tx.execute(
-            "INSERT INTO client_watermarks (client_id, last_mutation_id) VALUES (?1, ?2)
-             ON CONFLICT(client_id) DO UPDATE SET last_mutation_id = excluded.last_mutation_id",
-            params![client_id, last_seen as i64],
-        )?;
-        tx.execute(
-            "UPDATE sync_meta SET server_version = ?1 WHERE id = 1",
-            params![server_version as i64],
-        )?;
+        if last_seen != initial_watermark {
+            tx.execute(
+                "INSERT INTO client_watermarks (client_id, last_mutation_id) VALUES (?1, ?2)
+                 ON CONFLICT(client_id) DO UPDATE SET last_mutation_id = excluded.last_mutation_id",
+                params![client_id, last_seen as i64],
+            )?;
+        }
+        if server_version != initial_version {
+            tx.execute(
+                "UPDATE sync_meta SET server_version = ?1 WHERE id = 1",
+                params![server_version as i64],
+            )?;
+        }
         tx.commit()?;
+        self.clock = clock;
 
         Ok(PushReceipt {
             server_version,
@@ -425,47 +545,187 @@ impl SqliteAuthorityEngine {
 
     pub fn pull_since(&self, since_version: u64) -> Result<Vec<DeltaRecord>, SyncError> {
         let mut stmt = self.conn.prepare(
-            "SELECT server_version, table_name, row_id, hlc_packed, deleted, data_json
+            "SELECT server_version, table_name, row_id, deleted, data_json, clocks_json
              FROM sync_rows
              WHERE server_version > ?1
              ORDER BY server_version ASC",
         )?;
         let rows = stmt.query_map(params![since_version as i64], |r| {
-            let json_str: String = r.get(5)?;
             Ok((
                 r.get::<_, i64>(0)? as u64,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)? as u64,
-                r.get::<_, i32>(4)? != 0,
-                json_str,
+                r.get::<_, i64>(3)? != 0,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
             ))
         })?;
 
         let mut out = Vec::new();
         for row in rows {
-            let (server_version, table, row_id, hlc_packed, deleted, json_str) = row?;
+            let (server_version, table, row_id, deleted, data_json, clocks_json) = row?;
+            let clocks: RowClocks = parse_stored(&table, &row_id, &clocks_json)?;
+            let state = RowState {
+                data: Map::new(),
+                clocks,
+            };
+            let hlc = state
+                .row_hlc()
+                .cloned()
+                .ok_or_else(|| SyncError::CorruptRow(format!("{table}/{row_id} has no clock")))?;
+            let data = parse_stored(&table, &row_id, &data_json)?;
             out.push(DeltaRecord {
                 server_version,
                 table,
                 row_id,
-                hlc_packed,
+                hlc,
                 deleted,
-                data: serde_json::from_str(&json_str)?,
+                data,
             });
         }
         Ok(out)
     }
 }
 
-fn merge_json_objects(base: &mut Value, patch: &Value) {
-    if let (Value::Object(base_map), Value::Object(patch_map)) = (&mut *base, patch) {
-        for (k, v) in patch_map {
-            base_map.insert(k.clone(), v.clone());
+fn init_schema(conn: &mut Connection) -> Result<(), SyncError> {
+    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+    let tx = conn.transaction()?;
+    let found: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    match found {
+        SCHEMA_VERSION => {}
+        0 => {
+            let has_tables: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name IN
+                     ('sync_meta', 'client_watermarks', 'sync_rows'))",
+                [],
+                |r| r.get(0),
+            )?;
+            if has_tables {
+                // Pre-versioned layout (row-level `hlc_packed`); its clocks cannot be upgraded to
+                // field-level clocks without inventing history.
+                return Err(SyncError::UnsupportedSchema {
+                    found,
+                    expected: SCHEMA_VERSION,
+                });
+            }
+            tx.execute_batch(
+                "CREATE TABLE sync_meta (
+                     id INTEGER PRIMARY KEY CHECK (id = 1),
+                     server_version INTEGER NOT NULL
+                 );
+                 INSERT INTO sync_meta (id, server_version) VALUES (1, 0);
+
+                 CREATE TABLE client_watermarks (
+                     client_id TEXT PRIMARY KEY,
+                     last_mutation_id INTEGER NOT NULL
+                 );
+
+                 CREATE TABLE sync_rows (
+                     table_name TEXT NOT NULL,
+                     row_id TEXT NOT NULL,
+                     server_version INTEGER NOT NULL,
+                     deleted INTEGER NOT NULL,
+                     data_json TEXT NOT NULL,
+                     clocks_json TEXT NOT NULL,
+                     PRIMARY KEY (table_name, row_id)
+                 );
+
+                 CREATE INDEX idx_sync_rows_version ON sync_rows(server_version);",
+            )?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
-    } else {
-        *base = patch.clone();
+        _ => {
+            return Err(SyncError::UnsupportedSchema {
+                found,
+                expected: SCHEMA_VERSION,
+            });
+        }
     }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Stored JSON that fails to parse is authority corruption, not a client error.
+fn parse_stored<T: serde::de::DeserializeOwned>(
+    table: &str,
+    row_id: &str,
+    json: &str,
+) -> Result<T, SyncError> {
+    serde_json::from_str(json)
+        .map_err(|err| SyncError::CorruptRow(format!("{table}/{row_id}: {err}")))
+}
+
+fn read_watermark(tx: &Transaction<'_>, client_id: &str) -> Result<u64, SyncError> {
+    let v: Option<i64> = tx
+        .query_row(
+            "SELECT last_mutation_id FROM client_watermarks WHERE client_id = ?1",
+            params![client_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(v.unwrap_or(0) as u64)
+}
+
+fn read_version(tx: &Transaction<'_>) -> Result<u64, SyncError> {
+    let v: i64 = tx.query_row(
+        "SELECT server_version FROM sync_meta WHERE id = 1",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(v as u64)
+}
+
+fn read_row(
+    tx: &Transaction<'_>,
+    table: &str,
+    row_id: &str,
+) -> Result<Option<RowState>, SyncError> {
+    let stored: Option<(String, String)> = tx
+        .query_row(
+            "SELECT data_json, clocks_json FROM sync_rows WHERE table_name = ?1 AND row_id = ?2",
+            params![table, row_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((data_json, clocks_json)) = stored else {
+        return Ok(None);
+    };
+    let Value::Object(data) = parse_stored(table, row_id, &data_json)? else {
+        return Err(SyncError::CorruptRow(format!(
+            "{table}/{row_id} data is not an object"
+        )));
+    };
+    Ok(Some(RowState {
+        data,
+        clocks: parse_stored(table, row_id, &clocks_json)?,
+    }))
+}
+
+fn write_row(
+    tx: &Transaction<'_>,
+    table: &str,
+    row_id: &str,
+    server_version: u64,
+    row: &RowState,
+) -> Result<(), SyncError> {
+    tx.execute(
+        "INSERT INTO sync_rows (table_name, row_id, server_version, deleted, data_json, clocks_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(table_name, row_id) DO UPDATE SET
+             server_version = excluded.server_version,
+             deleted = excluded.deleted,
+             data_json = excluded.data_json,
+             clocks_json = excluded.clocks_json",
+        params![
+            table,
+            row_id,
+            server_version as i64,
+            i64::from(row.is_deleted()),
+            serde_json::to_string(&row.data)?,
+            serde_json::to_string(&row.clocks)?,
+        ],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -473,6 +733,41 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    const NOW: u64 = 1_000_000;
+
+    fn engine() -> SqliteAuthorityEngine {
+        SqliteAuthorityEngine::open_in_memory(1, 60_000).expect("open")
+    }
+
+    fn mutation(
+        client: &str,
+        id: u64,
+        row: &str,
+        hlc: Hlc,
+        patch: Option<Value>,
+    ) -> MutationEnvelope {
+        MutationEnvelope {
+            client_id: client.to_owned(),
+            mutation_id: id,
+            table: "tasks".to_owned(),
+            row_id: row.to_owned(),
+            hlc,
+            patch,
+        }
+    }
+
+    fn row_of(engine: &SqliteAuthorityEngine, row_id: &str) -> Option<DeltaRecord> {
+        engine
+            .pull_since(0)
+            .expect("pull")
+            .into_iter()
+            .find(|d| d.row_id == row_id)
+    }
+
+    fn count(engine: &SqliteAuthorityEngine, sql: &str) -> i64 {
+        engine.conn.query_row(sql, [], |r| r.get(0)).expect("count")
+    }
 
     #[test]
     fn hlc_maintains_monotonicity_and_rejects_excessive_drift() {
@@ -491,10 +786,21 @@ mod tests {
             merged.observe_remote(&runaway, 1_050, 5_000),
             Err(SyncError::ClockDriftExceeded { .. })
         ));
+
+        let saturated = Hlc::new(5, u16::MAX, 1);
+        assert!(matches!(
+            saturated.tick_local(5),
+            Err(SyncError::LogicalOverflow)
+        ));
+        assert!(
+            Hlc::new(0, 0, 1)
+                .observe_remote(&Hlc::new(0, 0, 2), u64::MAX, 10)
+                .is_ok()
+        );
     }
 
     #[test]
-    fn binary_frame_codec_round_trips() {
+    fn binary_frame_codec_round_trips_and_rejects_corruption() {
         let frame = SyncFrame::Presence {
             state: PresenceState {
                 room: "board-1".to_owned(),
@@ -505,54 +811,573 @@ mod tests {
             },
         };
         let bytes = frame.encode().expect("encode");
-        let decoded = SyncFrame::decode(&bytes).expect("decode");
-        assert_eq!(decoded, frame);
+        assert_eq!(SyncFrame::decode(&bytes).expect("decode"), frame);
+
+        let mut wrong_tag = bytes.clone();
+        wrong_tag[3] = 1;
+        assert!(matches!(
+            SyncFrame::decode(&wrong_tag),
+            Err(SyncError::InvalidFrame("frame tag mismatch"))
+        ));
+        assert!(matches!(
+            SyncFrame::decode(&bytes[..bytes.len() - 1]),
+            Err(SyncError::InvalidFrame("payload length mismatch"))
+        ));
     }
 
     #[test]
-    fn authority_engine_deduplicates_retries_and_converges_deltas() {
-        let mut engine = SqliteAuthorityEngine::open_in_memory(1, 60_000).expect("open");
-        let batch = vec![MutationEnvelope {
-            client_id: "client-a".to_owned(),
-            mutation_id: 1,
-            table: "tasks".to_owned(),
-            row_id: "t-1".to_owned(),
-            hlc: Hlc::new(10_000, 0, 10),
-            patch: Some(json!({"title": "Ship sync", "done": false})),
-        }];
+    fn wire_payload_uses_camel_case_shared_with_typescript() {
+        let frame = SyncFrame::Push {
+            client_id: "c1".to_owned(),
+            mutations: vec![mutation(
+                "c1",
+                1,
+                "t-1",
+                Hlc::new(5, 1, 9),
+                Some(json!({"done": true})),
+            )],
+        };
+        let value = serde_json::to_value(&frame).expect("json");
+        assert_eq!(
+            value,
+            json!({
+                "kind": "push",
+                "clientId": "c1",
+                "mutations": [{
+                    "clientId": "c1",
+                    "mutationId": 1,
+                    "table": "tasks",
+                    "rowId": "t-1",
+                    "hlc": {"wallMs": 5, "logical": 1, "nodeId": 9},
+                    "patch": {"done": true}
+                }]
+            })
+        );
+        let pull = serde_json::to_value(SyncFrame::PullDelta {
+            server_version: 3,
+            last_mutation_id: 2,
+            records: vec![],
+        })
+        .expect("json");
+        assert_eq!(
+            pull,
+            json!({"kind": "pullDelta", "serverVersion": 3, "lastMutationId": 2, "records": []})
+        );
+    }
 
-        let r1 = engine
-            .apply_push("client-a", &batch, 10_005)
-            .expect("push 1");
-        assert_eq!(r1.applied_count, 1);
-        assert_eq!(r1.deduplicated_count, 0);
+    #[test]
+    fn identical_batch_replayed_ten_times_applies_exactly_once() {
+        let mut engine = engine();
+        let batch = vec![
+            mutation(
+                "client-a",
+                1,
+                "t-1",
+                Hlc::new(NOW, 0, 10),
+                Some(json!({"title": "Ship sync", "done": false})),
+            ),
+            mutation(
+                "client-a",
+                2,
+                "t-2",
+                Hlc::new(NOW, 1, 10),
+                Some(json!({"title": "Review"})),
+            ),
+        ];
 
-        // Retrying the exact same batch must be idempotent.
-        let r2 = engine
-            .apply_push("client-a", &batch, 10_010)
-            .expect("push retry");
-        assert_eq!(r2.applied_count, 0);
-        assert_eq!(r2.deduplicated_count, 1);
-        assert_eq!(r2.server_version, r1.server_version);
+        let first = engine.apply_push("client-a", &batch, NOW).expect("push");
+        assert_eq!(first.applied_count, 2);
+        assert_eq!(first.deduplicated_count, 0);
 
-        // Client B updates `done` with a newer HLC.
+        for _ in 0..10 {
+            let retry = engine
+                .apply_push("client-a", &batch, NOW + 5)
+                .expect("retry");
+            assert_eq!(retry.applied_count, 0);
+            assert_eq!(retry.deduplicated_count, batch.len() as u32);
+            assert_eq!(retry.server_version, first.server_version);
+            assert_eq!(retry.last_mutation_id, 2);
+        }
+        assert_eq!(engine.current_version().expect("version"), 2);
+        assert_eq!(engine.pull_since(0).expect("pull").len(), 2);
+    }
+
+    #[test]
+    fn stale_upsert_never_resurrects_a_tombstone() {
+        let mut engine = engine();
         engine
             .apply_push(
-                "client-b",
-                &[MutationEnvelope {
-                    client_id: "client-b".to_owned(),
-                    mutation_id: 1,
-                    table: "tasks".to_owned(),
-                    row_id: "t-1".to_owned(),
-                    hlc: Hlc::new(10_020, 0, 11),
-                    patch: Some(json!({"done": true})),
-                }],
-                10_025,
+                "a",
+                &[mutation(
+                    "a",
+                    1,
+                    "t-1",
+                    Hlc::new(NOW, 0, 1),
+                    Some(json!({"title": "x"})),
+                )],
+                NOW,
             )
-            .expect("push b");
+            .expect("create");
+        engine
+            .apply_push(
+                "a",
+                &[mutation("a", 2, "t-1", Hlc::new(NOW + 10, 0, 1), None)],
+                NOW,
+            )
+            .expect("delete");
+        let deleted = row_of(&engine, "t-1").expect("row");
+        assert!(deleted.deleted);
+        assert_eq!(deleted.data, json!({}));
+        let version_after_delete = engine.current_version().expect("version");
 
-        let deltas = engine.pull_since(0).expect("pull");
-        assert_eq!(deltas.len(), 1);
-        assert_eq!(deltas[0].data, json!({"title": "Ship sync", "done": true}));
+        // Client B edited the row before the delete happened (older HLC) and only now reconnects.
+        let receipt = engine
+            .apply_push(
+                "b",
+                &[mutation(
+                    "b",
+                    1,
+                    "t-1",
+                    Hlc::new(NOW + 5, 0, 2),
+                    Some(json!({"done": true})),
+                )],
+                NOW,
+            )
+            .expect("stale upsert");
+        assert_eq!(receipt.applied_count, 1);
+        assert_eq!(receipt.last_mutation_id, 1);
+        assert_eq!(receipt.server_version, version_after_delete);
+        let still_deleted = row_of(&engine, "t-1").expect("row");
+        assert!(still_deleted.deleted);
+        assert_eq!(still_deleted.data, json!({}));
+
+        // A write after the delete resurrects the row with only the post-delete fields.
+        engine
+            .apply_push(
+                "b",
+                &[mutation(
+                    "b",
+                    2,
+                    "t-1",
+                    Hlc::new(NOW + 20, 0, 2),
+                    Some(json!({"title": "reborn"})),
+                )],
+                NOW,
+            )
+            .expect("resurrect");
+        let reborn = row_of(&engine, "t-1").expect("row");
+        assert!(!reborn.deleted);
+        assert_eq!(reborn.data, json!({"title": "reborn"}));
+        assert_eq!(reborn.hlc, Hlc::new(NOW + 20, 0, 2));
+    }
+
+    #[test]
+    fn delete_keeps_fields_written_after_it() {
+        let mut engine = engine();
+        engine
+            .apply_push(
+                "a",
+                &[mutation(
+                    "a",
+                    1,
+                    "t-1",
+                    Hlc::new(NOW + 30, 0, 1),
+                    Some(json!({"done": true})),
+                )],
+                NOW,
+            )
+            .expect("newer write first");
+        engine
+            .apply_push(
+                "b",
+                &[mutation("b", 1, "t-1", Hlc::new(NOW + 10, 0, 2), None)],
+                NOW,
+            )
+            .expect("older delete");
+        let row = row_of(&engine, "t-1").expect("row");
+        assert!(!row.deleted);
+        assert_eq!(row.data, json!({"done": true}));
+    }
+
+    #[test]
+    fn last_write_wins_per_field_not_per_row() {
+        let mut engine = engine();
+        engine
+            .apply_push(
+                "a",
+                &[mutation(
+                    "a",
+                    1,
+                    "t-1",
+                    Hlc::new(NOW + 20, 0, 1),
+                    Some(json!({"title": "newer title"})),
+                )],
+                NOW,
+            )
+            .expect("newer title");
+        engine
+            .apply_push(
+                "b",
+                &[mutation(
+                    "b",
+                    1,
+                    "t-1",
+                    Hlc::new(NOW + 10, 0, 2),
+                    Some(json!({"title": "older title", "done": true})),
+                )],
+                NOW,
+            )
+            .expect("older patch with another field");
+        let row = row_of(&engine, "t-1").expect("row");
+        assert_eq!(row.data, json!({"title": "newer title", "done": true}));
+        assert_eq!(row.hlc, Hlc::new(NOW + 20, 0, 1));
+    }
+
+    #[test]
+    fn equal_wall_and_logical_ties_break_on_node_id_in_any_arrival_order() {
+        let low = |id| {
+            mutation(
+                "a",
+                id,
+                "t-1",
+                Hlc::new(NOW, 0, 1),
+                Some(json!({"v": "low"})),
+            )
+        };
+        let high = |id| {
+            mutation(
+                "b",
+                id,
+                "t-1",
+                Hlc::new(NOW, 0, 2),
+                Some(json!({"v": "high"})),
+            )
+        };
+
+        let mut forward = engine();
+        forward.apply_push("a", &[low(1)], NOW).expect("a");
+        forward.apply_push("b", &[high(1)], NOW).expect("b");
+
+        let mut reverse = engine();
+        reverse.apply_push("b", &[high(1)], NOW).expect("b");
+        reverse.apply_push("a", &[low(1)], NOW).expect("a");
+
+        assert_eq!(
+            row_of(&forward, "t-1").expect("row").data,
+            json!({"v": "high"})
+        );
+        assert_eq!(
+            row_of(&reverse, "t-1").expect("row").data,
+            json!({"v": "high"})
+        );
+    }
+
+    #[test]
+    fn mutation_gap_rejects_whole_batch_without_side_effects() {
+        let mut engine = engine();
+        let m = |id, row: &str| {
+            mutation(
+                "a",
+                id,
+                row,
+                Hlc::new(NOW, id as u16, 1),
+                Some(json!({"n": id})),
+            )
+        };
+        engine.apply_push("a", &[m(1, "r1")], NOW).expect("first");
+
+        let gap = engine.apply_push("a", &[m(2, "r2"), m(4, "r4")], NOW);
+        assert!(matches!(
+            gap,
+            Err(SyncError::MutationGap {
+                expected: 3,
+                received: 4,
+                ..
+            })
+        ));
+        assert_eq!(engine.client_watermark("a").expect("mark"), 1);
+        assert_eq!(engine.current_version().expect("version"), 1);
+        assert!(row_of(&engine, "r2").is_none());
+
+        let reordered = engine.apply_push("a", &[m(3, "r3"), m(2, "r2")], NOW);
+        assert!(matches!(
+            reordered,
+            Err(SyncError::MutationGap {
+                expected: 2,
+                received: 3,
+                ..
+            })
+        ));
+
+        // Retry overlap plus contiguous continuation is accepted.
+        let ok = engine
+            .apply_push("a", &[m(1, "r1"), m(2, "r2"), m(3, "r3")], NOW)
+            .expect("contiguous");
+        assert_eq!(ok.deduplicated_count, 1);
+        assert_eq!(ok.applied_count, 2);
+        assert_eq!(ok.last_mutation_id, 3);
+    }
+
+    #[test]
+    fn push_validation_rejects_foreign_client_ids_and_non_scalar_patches() {
+        let mut engine = engine();
+        let foreign = mutation("b", 1, "t-1", Hlc::new(NOW, 0, 1), Some(json!({"x": 1})));
+        assert!(matches!(
+            engine.apply_push("a", &[foreign], NOW),
+            Err(SyncError::InvalidPush(_))
+        ));
+        assert!(matches!(
+            engine.apply_push("", &[], NOW),
+            Err(SyncError::InvalidPush(_))
+        ));
+        let nested = mutation(
+            "a",
+            1,
+            "t-1",
+            Hlc::new(NOW, 0, 1),
+            Some(json!({"x": {"deep": 1}})),
+        );
+        assert!(matches!(
+            engine.apply_push("a", &[nested], NOW),
+            Err(SyncError::InvalidPush(_))
+        ));
+        let scalar_patch = mutation("a", 1, "t-1", Hlc::new(NOW, 0, 1), Some(json!(7)));
+        assert!(matches!(
+            engine.apply_push("a", &[scalar_patch], NOW),
+            Err(SyncError::InvalidPush(_))
+        ));
+        let zero = mutation("a", 0, "t-1", Hlc::new(NOW, 0, 1), Some(json!({})));
+        assert!(matches!(
+            engine.apply_push("a", &[zero], NOW),
+            Err(SyncError::InvalidPush(_))
+        ));
+        assert_eq!(count(&engine, "SELECT COUNT(*) FROM sync_rows"), 0);
+    }
+
+    #[test]
+    fn corrupt_stored_rows_surface_as_corrupt_row() {
+        let mut engine = engine();
+        engine
+            .apply_push(
+                "a",
+                &[mutation(
+                    "a",
+                    1,
+                    "t-1",
+                    Hlc::new(NOW, 0, 1),
+                    Some(json!({"x": 1})),
+                )],
+                NOW,
+            )
+            .expect("push");
+        engine
+            .conn
+            .execute("UPDATE sync_rows SET clocks_json = '{oops'", [])
+            .expect("corrupt");
+        assert!(matches!(
+            engine.pull_since(0),
+            Err(SyncError::CorruptRow(_))
+        ));
+        assert!(matches!(
+            engine.apply_push(
+                "a",
+                &[mutation(
+                    "a",
+                    2,
+                    "t-1",
+                    Hlc::new(NOW, 1, 1),
+                    Some(json!({"x": 2}))
+                )],
+                NOW,
+            ),
+            Err(SyncError::CorruptRow(_))
+        ));
+    }
+
+    #[test]
+    fn empty_batch_has_no_side_effects() {
+        let mut engine = engine();
+        let receipt = engine.apply_push("ghost", &[], NOW).expect("empty");
+        assert_eq!(receipt.applied_count, 0);
+        assert_eq!(receipt.server_version, 0);
+        assert_eq!(count(&engine, "SELECT COUNT(*) FROM client_watermarks"), 0);
+    }
+
+    #[test]
+    fn drift_mid_batch_rolls_back_rows_watermark_and_clock() {
+        let mut engine = engine();
+        let batch = [
+            mutation(
+                "a",
+                1,
+                "t-1",
+                Hlc::new(NOW, 0, 1),
+                Some(json!({"ok": true})),
+            ),
+            mutation(
+                "a",
+                2,
+                "t-2",
+                Hlc::new(NOW + 10 * 60_000, 0, 1),
+                Some(json!({"rogue": true})),
+            ),
+        ];
+        assert!(matches!(
+            engine.apply_push("a", &batch, NOW),
+            Err(SyncError::ClockDriftExceeded { .. })
+        ));
+        assert_eq!(engine.client_watermark("a").expect("mark"), 0);
+        assert_eq!(engine.current_version().expect("version"), 0);
+        assert_eq!(engine.clock, Hlc::new(0, 0, 1));
+        assert_eq!(count(&engine, "SELECT COUNT(*) FROM sync_rows"), 0);
+    }
+
+    /// Deterministic xorshift PRNG so convergence fixtures need no extra dependency.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    fn interleaved_edits(
+        seed: u64,
+        total: usize,
+    ) -> (Vec<MutationEnvelope>, Vec<MutationEnvelope>) {
+        let mut rng = Rng(seed);
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        for i in 0..total {
+            let to_a = rng.below(2) == 0;
+            let (client, node, list) = if to_a {
+                ("a", 1, &mut a)
+            } else {
+                ("b", 2, &mut b)
+            };
+            let row = format!("r{}", rng.below(12));
+            // Coarse wall clock forces many equal-wall collisions resolved by logical/node.
+            let hlc = Hlc::new(NOW + (i as u64 / 3), rng.below(3) as u16, node);
+            let patch = if rng.below(6) == 0 {
+                None
+            } else {
+                let field = ["title", "done", "rank"][rng.below(3) as usize];
+                Some(json!({ field: i, "by": client }))
+            };
+            let id = list.len() as u64 + 1;
+            list.push(mutation(client, id, &row, hlc, patch));
+        }
+        (a, b)
+    }
+
+    fn converged_rows(engine: &SqliteAuthorityEngine) -> Vec<(String, bool, Value, Hlc)> {
+        let mut rows: Vec<_> = engine
+            .pull_since(0)
+            .expect("pull")
+            .into_iter()
+            .map(|d| (d.row_id, d.deleted, d.data, d.hlc))
+            .collect();
+        rows.sort_by(|x, y| x.0.cmp(&y.0));
+        rows
+    }
+
+    #[test]
+    fn five_hundred_interleaved_edits_converge_regardless_of_push_order() {
+        for seed in [0x9E37_79B9_7F4A_7C15, 42, 7_777_777] {
+            let (a, b) = interleaved_edits(seed, 500);
+
+            let mut a_first = engine();
+            a_first.apply_push("a", &a, NOW).expect("a");
+            a_first.apply_push("b", &b, NOW).expect("b");
+
+            let mut b_first = engine();
+            b_first.apply_push("b", &b, NOW).expect("b");
+            b_first.apply_push("a", &a, NOW).expect("a");
+
+            // Small batches interleaved, with retried overlaps.
+            let mut chunked = engine();
+            let (mut ia, mut ib) = (0, 0);
+            let mut rng = Rng(seed ^ 0xABCD);
+            while ia < a.len() || ib < b.len() {
+                let take = 1 + rng.below(25) as usize;
+                if (rng.below(2) == 0 && ia < a.len()) || ib >= b.len() {
+                    let end = (ia + take).min(a.len());
+                    chunked
+                        .apply_push("a", &a[ia.saturating_sub(2)..end], NOW)
+                        .expect("a chunk");
+                    ia = end;
+                } else {
+                    let end = (ib + take).min(b.len());
+                    chunked
+                        .apply_push("b", &b[ib.saturating_sub(2)..end], NOW)
+                        .expect("b chunk");
+                    ib = end;
+                }
+            }
+
+            let expected = converged_rows(&a_first);
+            assert!(expected.len() >= 10, "fixture should touch most rows");
+            assert!(
+                expected.iter().any(|r| r.1),
+                "fixture should leave tombstones"
+            );
+            assert_eq!(converged_rows(&b_first), expected, "seed {seed}");
+            assert_eq!(converged_rows(&chunked), expected, "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn file_database_persists_and_refuses_legacy_or_future_schemas() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("authority.db");
+        {
+            let mut engine = SqliteAuthorityEngine::open(&path, 1, 60_000).expect("open");
+            engine
+                .apply_push(
+                    "a",
+                    &[mutation(
+                        "a",
+                        1,
+                        "t-1",
+                        Hlc::new(NOW, 0, 1),
+                        Some(json!({"x": 1})),
+                    )],
+                    NOW,
+                )
+                .expect("push");
+        }
+        let reopened = SqliteAuthorityEngine::open(&path, 1, 60_000).expect("reopen");
+        assert_eq!(reopened.client_watermark("a").expect("mark"), 1);
+        assert_eq!(row_of(&reopened, "t-1").expect("row").data, json!({"x": 1}));
+        drop(reopened);
+
+        let legacy = dir.path().join("legacy.db");
+        Connection::open(&legacy)
+            .expect("legacy")
+            .execute_batch(
+                "CREATE TABLE sync_rows (table_name TEXT, row_id TEXT, server_version INTEGER,
+                     hlc_packed INTEGER, deleted INTEGER, data_json TEXT)",
+            )
+            .expect("legacy schema");
+        assert!(matches!(
+            SqliteAuthorityEngine::open(&legacy, 1, 60_000),
+            Err(SyncError::UnsupportedSchema { found: 0, .. })
+        ));
+
+        let future = dir.path().join("future.db");
+        Connection::open(&future)
+            .expect("future")
+            .pragma_update(None, "user_version", 99)
+            .expect("bump");
+        assert!(matches!(
+            SqliteAuthorityEngine::open(&future, 1, 60_000),
+            Err(SyncError::UnsupportedSchema { found: 99, .. })
+        ));
     }
 }

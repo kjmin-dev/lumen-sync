@@ -1,10 +1,9 @@
-import type { RowFields, SyncEngine, SyncStatus } from '@lumen-sync/core';
+import type { PendingMutation, Row, RowFields, SyncEngine, SyncStatus } from '@lumen-sync/core';
 import {
   createContext,
   type ReactNode,
   useCallback,
   useContext,
-  useRef,
   useSyncExternalStore,
 } from 'react';
 
@@ -32,26 +31,22 @@ export function useSyncStatus(): SyncStatus {
   return useSyncExternalStore(engine.subscribe, engine.getStatus, engine.getStatus);
 }
 
-export function useQuery(table: string): readonly (RowFields & { readonly id: string })[] {
+/**
+ * Projected rows of `table`. `SyncEngine.queryTable` keeps the array (and unchanged row objects)
+ * referentially stable until the table's visible content changes, so writes to other tables and
+ * authoritative confirmations of already-projected values do not re-render the caller.
+ */
+export function useQuery(table: string): readonly Row[] {
   const engine = useSyncEngine();
-  const cacheRef = useRef<{
-    json: string;
-    rows: readonly (RowFields & { readonly id: string })[];
-  }>({ json: '', rows: [] });
-
-  const getSnapshot = useCallback(() => {
-    const next = engine.queryTable(table);
-    const serialized = JSON.stringify(next);
-    if (serialized !== cacheRef.current.json) {
-      cacheRef.current = { json: serialized, rows: next };
-    }
-    return cacheRef.current.rows;
-  }, [engine, table]);
-
+  const getSnapshot = useCallback(() => engine.queryTable(table), [engine, table]);
   return useSyncExternalStore(engine.subscribe, getSnapshot, getSnapshot);
 }
 
-export function useMutate() {
+export function useMutate(): (
+  table: string,
+  rowId: string,
+  patch: RowFields | null,
+) => PendingMutation {
   const engine = useSyncEngine();
   return useCallback(
     (table: string, rowId: string, patch: RowFields | null) => engine.mutate(table, rowId, patch),

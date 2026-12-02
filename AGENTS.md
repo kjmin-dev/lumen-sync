@@ -8,26 +8,31 @@
 | -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
 | `crates/lumen-sync-core`   | `Hlc`, `SyncFrame` binary codec, and `SqliteAuthorityEngine`. Deterministic and synchronous; network transports stay out of this crate |
 | `crates/lumen-sync-server` | Tokio + Hyper HTTP/frame sync daemon wrapping `SqliteAuthorityEngine`                                                                  |
-| `packages/core`            | `@lumen-sync/core`: `SyncEngine` rebase projection, `HlcClock`, `PresenceRoom`, and `EdgeSyncCoordinator`                              |
+| `packages/core`            | `@lumen-sync/core`: `SyncEngine` rebase projection, `HlcClock`, `PresenceRoom`, `LS` codec, `HttpSyncTransport`, and `syncOnce`        |
 | `packages/react`           | `@lumen-sync/react`: `useSyncExternalStore` bindings with referentially stable query snapshots                                         |
 | `apps/console`             | `@lumen-sync/console`: split-screen network partition and rebase playground                                                            |
+| `fixtures/wire`            | Byte-exact `LS` frames checked by both the Rust and TypeScript codecs                                                                  |
 | `docs/design.md`           | Canonical consistency model, wire protocol, and authority storage rules                                                                |
 
 ## Engineering invariants
 
 1. **Separated base and optimistic layers.** `SyncEngine` never mutates `baseTables` from local client writes; `baseTables` moves exclusively on authoritative `rebase` bundles, and projected views replay unacknowledged `pending` mutations in `mutationId` order.
-2. **Idempotent push commits.** `SqliteAuthorityEngine::apply_push` advances `client_watermarks` and `sync_meta.server_version` inside the same SQLite transaction as `sync_rows` mutations. Any retried mutation with `mutation_id <= last_mutation_id` is skipped without side effects.
-3. **Bounded clock drift.** Remote HLC wall timestamps exceeding `physical_now_ms + max_drift_ms` are rejected before entering authority storage, preventing a rogue client clock from pinning LWW winners into the future.
-4. **Zero `unsafe` Rust and zero `any` TypeScript.** Enforced by Cargo workspace lints and `oxlint`.
+2. **Idempotent, gap-free push commits.** `SqliteAuthorityEngine::apply_push` advances `client_watermarks` and `sync_meta.server_version` inside the same SQLite transaction as `sync_rows` mutations. Any retried mutation with `mutation_id <= last_mutation_id` is skipped without side effects; the next new mutation must be exactly `last_mutation_id + 1`, and any rejection rolls back the whole batch, including the authority clock.
+3. **Order-independent field-level LWW.** Conflicts resolve per field on the full `(wall_ms, logical, node_id)` HLC order, and delete tombstones that writes older than the delete cannot cross. The stored result must depend only on the set of accepted mutations, never on push order (see `docs/design.md` §5).
+4. **Bounded clock drift.** Remote HLC wall timestamps exceeding `physical_now_ms + max_drift_ms` are rejected before entering authority storage, preventing a rogue client clock from pinning LWW winners into the future.
+5. **One wire format in two languages.** `SyncFrame` changes land in Rust, TypeScript, and `fixtures/wire` together; the fixture tests and `mise run check:e2e` must pass.
+6. **Zero `unsafe` Rust and zero `any` TypeScript.** Enforced by Cargo workspace lints and `oxlint`.
 
 ## Commands
 
-| Task                       | Command                    |
-| -------------------------- | -------------------------- |
-| Install JS dependencies    | `mise run install`         |
-| Format Rust and TypeScript | `mise run fmt`             |
-| Run all CI checks locally  | `mise run check`           |
-| Run only Rust checks       | `mise run check:rust`      |
-| Run only TypeScript checks | `mise run check:js`        |
-| Verify Markdown links      | `mise run check:docs`      |
-| Validate GitHub workflows  | `mise run check:workflows` |
+| Task                        | Command                    |
+| --------------------------- | -------------------------- |
+| Install JS dependencies     | `mise run install`         |
+| Format Rust and TypeScript  | `mise run fmt`             |
+| Run all CI checks locally   | `mise run check`           |
+| Run only Rust checks        | `mise run check:rust`      |
+| Run only TypeScript checks  | `mise run check:js`        |
+| Run TS ↔ Rust e2e suite     | `mise run check:e2e`       |
+| Measure design timing gates | `mise run bench`           |
+| Verify Markdown links       | `mise run check:docs`      |
+| Validate GitHub workflows   | `mise run check:workflows` |
