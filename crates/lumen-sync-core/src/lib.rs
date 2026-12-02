@@ -564,7 +564,7 @@ impl SqliteAuthorityEngine {
         let mut out = Vec::new();
         for row in rows {
             let (server_version, table, row_id, deleted, data_json, clocks_json) = row?;
-            let clocks: RowClocks = serde_json::from_str(&clocks_json)?;
+            let clocks: RowClocks = parse_stored(&table, &row_id, &clocks_json)?;
             let state = RowState {
                 data: Map::new(),
                 clocks,
@@ -573,13 +573,14 @@ impl SqliteAuthorityEngine {
                 .row_hlc()
                 .cloned()
                 .ok_or_else(|| SyncError::CorruptRow(format!("{table}/{row_id} has no clock")))?;
+            let data = parse_stored(&table, &row_id, &data_json)?;
             out.push(DeltaRecord {
                 server_version,
                 table,
                 row_id,
                 hlc,
                 deleted,
-                data: serde_json::from_str(&data_json)?,
+                data,
             });
         }
         Ok(out)
@@ -644,6 +645,16 @@ fn init_schema(conn: &mut Connection) -> Result<(), SyncError> {
     Ok(())
 }
 
+/// Stored JSON that fails to parse is authority corruption, not a client error.
+fn parse_stored<T: serde::de::DeserializeOwned>(
+    table: &str,
+    row_id: &str,
+    json: &str,
+) -> Result<T, SyncError> {
+    serde_json::from_str(json)
+        .map_err(|err| SyncError::CorruptRow(format!("{table}/{row_id}: {err}")))
+}
+
 fn read_watermark(tx: &Transaction<'_>, client_id: &str) -> Result<u64, SyncError> {
     let v: Option<i64> = tx
         .query_row(
@@ -679,14 +690,14 @@ fn read_row(
     let Some((data_json, clocks_json)) = stored else {
         return Ok(None);
     };
-    let Value::Object(data) = serde_json::from_str(&data_json)? else {
+    let Value::Object(data) = parse_stored(table, row_id, &data_json)? else {
         return Err(SyncError::CorruptRow(format!(
             "{table}/{row_id} data is not an object"
         )));
     };
     Ok(Some(RowState {
         data,
-        clocks: serde_json::from_str(&clocks_json)?,
+        clocks: parse_stored(table, row_id, &clocks_json)?,
     }))
 }
 
@@ -1141,6 +1152,46 @@ mod tests {
             Err(SyncError::InvalidPush(_))
         ));
         assert_eq!(count(&engine, "SELECT COUNT(*) FROM sync_rows"), 0);
+    }
+
+    #[test]
+    fn corrupt_stored_rows_surface_as_corrupt_row() {
+        let mut engine = engine();
+        engine
+            .apply_push(
+                "a",
+                &[mutation(
+                    "a",
+                    1,
+                    "t-1",
+                    Hlc::new(NOW, 0, 1),
+                    Some(json!({"x": 1})),
+                )],
+                NOW,
+            )
+            .expect("push");
+        engine
+            .conn
+            .execute("UPDATE sync_rows SET clocks_json = '{oops'", [])
+            .expect("corrupt");
+        assert!(matches!(
+            engine.pull_since(0),
+            Err(SyncError::CorruptRow(_))
+        ));
+        assert!(matches!(
+            engine.apply_push(
+                "a",
+                &[mutation(
+                    "a",
+                    2,
+                    "t-1",
+                    Hlc::new(NOW, 1, 1),
+                    Some(json!({"x": 2}))
+                )],
+                NOW,
+            ),
+            Err(SyncError::CorruptRow(_))
+        ));
     }
 
     #[test]
