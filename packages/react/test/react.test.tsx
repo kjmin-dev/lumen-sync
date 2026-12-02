@@ -1,9 +1,25 @@
 // @vitest-environment happy-dom
-import { type Row, SyncEngine, type SyncStatus } from '@lumen-sync/core';
+import {
+  encodeFrame,
+  type Row,
+  SyncEngine,
+  type SyncStatus,
+  type WebSocketEvents,
+  type WebSocketLike,
+  WebSocketSyncClient,
+  type WebSocketSyncSnapshot,
+} from '@lumen-sync/core';
 import { act, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { SyncProvider, useMutate, useQuery, useSyncEngine, useSyncStatus } from '../src/index.js';
+import {
+  SyncProvider,
+  useConnection,
+  useMutate,
+  useQuery,
+  useSyncEngine,
+  useSyncStatus,
+} from '../src/index.js';
 
 beforeAll(() => {
   Reflect.set(globalThis, 'IS_REACT_ACT_ENVIRONMENT', true);
@@ -29,6 +45,29 @@ function createQueryProbe(table: string) {
     return null;
   }
   return { QueryProbe, renders };
+}
+
+/** Socket that never touches the network; the test drives its events. */
+class IdleSocket implements WebSocketLike {
+  binaryType: BinaryType = 'blob';
+  readyState = 0;
+  private readonly listeners: {
+    [K in keyof WebSocketEvents]: ((event: WebSocketEvents[K]) => void)[];
+  } = { open: [], error: [], message: [], close: [] };
+
+  addEventListener<K extends keyof WebSocketEvents>(
+    type: K,
+    listener: (event: WebSocketEvents[K]) => void,
+  ): void {
+    this.listeners[type].push(listener);
+  }
+
+  dispatch<K extends keyof WebSocketEvents>(type: K, event: WebSocketEvents[K]): void {
+    for (const listener of this.listeners[type]) listener(event);
+  }
+
+  send(): void {}
+  close(): void {}
 }
 
 function Orphan() {
@@ -127,5 +166,45 @@ describe('@lumen-sync/react bindings', () => {
     } finally {
       console.error = original;
     }
+  });
+
+  it('follows WebSocket connection state and peer presence', () => {
+    const engine = new SyncEngine('c-test', 1);
+    let socket: IdleSocket | null = null;
+    const client = new WebSocketSyncClient(engine, {
+      url: 'ws://authority.test/v1/ws',
+      createSocket: () => {
+        socket = new IdleSocket();
+        return socket;
+      },
+    });
+    const snapshots: WebSocketSyncSnapshot[] = [];
+    function ConnectionProbe() {
+      snapshots.push(useConnection(client));
+      return null;
+    }
+    render(<ConnectionProbe />);
+    expect(snapshots.at(-1)?.connection).toBe('stopped');
+
+    act(() => client.start());
+    expect(snapshots.at(-1)?.connection).toBe('connecting');
+    act(() => {
+      if (!socket) throw new Error('no socket');
+      socket.readyState = 1;
+      socket.dispatch('open', new Event('open'));
+    });
+    expect(snapshots.at(-1)).toMatchObject({ connection: 'open', sessions: 1 });
+
+    const rendersBefore = snapshots.length;
+    act(() => {
+      const state = { room: 'r', clientId: 'peer', cursorX: 1, cursorY: 1, selectionId: null };
+      const data = encodeFrame({ kind: 'presence', state }).buffer;
+      socket?.dispatch('message', new MessageEvent('message', { data }));
+    });
+    expect(snapshots.length).toBe(rendersBefore + 1);
+    expect(snapshots.at(-1)?.presenceRevision).toBe(1);
+    expect(client.activePeers()).toMatchObject([{ clientId: 'peer' }]);
+    act(() => client.stop());
+    expect(snapshots.at(-1)?.connection).toBe('stopped');
   });
 });
