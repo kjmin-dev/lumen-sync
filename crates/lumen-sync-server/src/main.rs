@@ -1,365 +1,149 @@
-use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use clap::Parser;
-use http::{Method, Request, Response, StatusCode};
-use http_body_util::{BodyExt, Full};
-use hyper::body::{Bytes, Incoming};
-use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
-use lumen_sync_core::{SqliteAuthorityEngine, SyncError, SyncFrame};
-use serde_json::json;
+use lumen_sync_core::{PushLimits, SqliteAuthorityEngine};
+use lumen_sync_server::{App, ServerConfig, serve};
 use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tracing::{error, info};
+use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "lumen-sync-server",
     version,
-    about = "SQLite WAL authoritative delta-sync server for Lumen Sync."
+    about = "SQLite WAL authoritative delta-sync server for Lumen Sync (HTTP + WebSocket)."
 )]
 struct Args {
     /// Path to the SQLite authority database (`:memory:` for ephemeral mode).
     #[arg(long, default_value = "lumen-sync.db")]
     db: PathBuf,
-    /// Socket address to bind HTTP sync endpoints (port 0 picks a free port).
+    /// Socket address to bind (port 0 picks a free port).
     #[arg(long, default_value = "127.0.0.1:4480")]
     listen: SocketAddr,
     /// Maximum tolerated remote HLC drift in milliseconds.
     #[arg(long, default_value_t = 60_000)]
     max_drift_ms: u64,
+    /// Bearer token required on `/v1/*` (at least 16 characters of [A-Za-z0-9._~-]).
+    #[arg(long, env = "LUMEN_SYNC_AUTH_TOKEN", hide_env_values = true)]
+    auth_token: Option<String>,
+    /// Cross-origin browser origin to allow, e.g. `https://app.example` (repeatable).
+    /// Same-origin requests and non-browser clients are always allowed.
+    #[arg(long = "cors-origin", value_name = "ORIGIN")]
+    cors_origins: Vec<String>,
+    /// Largest accepted request body or WebSocket message, in bytes.
+    #[arg(long, default_value_t = 4 * 1024 * 1024)]
+    max_body_bytes: usize,
+    /// Mutations accepted in one push.
+    #[arg(long, default_value_t = 1_000)]
+    max_push_mutations: usize,
+    /// Records per pullDelta page.
+    #[arg(long, default_value_t = 1_000)]
+    max_pull_records: usize,
+    /// Concurrent connections, WebSocket sessions included.
+    #[arg(long, default_value_t = 1_024)]
+    max_connections: usize,
+    /// Time allowed to receive a request body, in milliseconds.
+    #[arg(long, default_value_t = 30_000)]
+    body_timeout_ms: u64,
+    /// Close WebSocket sessions that send nothing for this long, in milliseconds.
+    #[arg(long, default_value_t = 60_000)]
+    ws_idle_timeout_ms: u64,
+    /// Time in-flight work gets to finish after SIGINT/SIGTERM, in milliseconds.
+    #[arg(long, default_value_t = 10_000)]
+    shutdown_grace_ms: u64,
 }
 
-type SharedEngine = Arc<Mutex<SqliteAuthorityEngine>>;
+impl Args {
+    fn config(&self) -> ServerConfig {
+        ServerConfig {
+            max_body_bytes: self.max_body_bytes,
+            max_pull_records: self.max_pull_records,
+            max_connections: self.max_connections,
+            body_timeout: Duration::from_millis(self.body_timeout_ms),
+            ws_idle_timeout: Duration::from_millis(self.ws_idle_timeout_ms),
+            shutdown_grace: Duration::from_millis(self.shutdown_grace_ms),
+            cors_origins: self.cors_origins.clone(),
+            auth_token: self.auth_token.clone(),
+            ..ServerConfig::default()
+        }
+    }
+
+    fn limits(&self) -> PushLimits {
+        PushLimits {
+            max_mutations: self.max_push_mutations,
+            ..PushLimits::default()
+        }
+    }
+}
+
+/// Resolves on SIGINT (Ctrl-C) or, on Unix, SIGTERM.
+async fn shutdown_signal() {
+    let interrupt = async {
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            error!(%err, "cannot listen for Ctrl-C");
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(err) => {
+                error!(%err, "cannot listen for SIGTERM");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        () = interrupt => {}
+        () = terminate => {}
+    }
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Logs go to stderr; stdout carries only the machine-readable "listening on" line.
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+
     let args = Args::parse();
     let engine = if args.db.as_os_str() == ":memory:" {
         SqliteAuthorityEngine::open_in_memory(1, args.max_drift_ms)?
     } else {
         SqliteAuthorityEngine::open(&args.db, 1, args.max_drift_ms)?
-    };
+    }
+    .with_limits(args.limits());
+    let app = App::new(engine, args.config())?;
+
     let listener = TcpListener::bind(args.listen).await?;
+    let addr = listener.local_addr()?;
     // The bound address (not the requested one) is printed so `--listen 127.0.0.1:0` is usable
     // by test harnesses.
-    println!(
-        "lumen-sync-server listening on http://{}",
-        listener.local_addr()?
-    );
-    serve(listener, Arc::new(Mutex::new(engine))).await
-}
+    println!("lumen-sync-server listening on http://{addr}");
+    info!(%addr, db = %args.db.display(), "authority ready");
 
-async fn serve(
-    listener: TcpListener,
-    state: SharedEngine,
-) -> Result<(), Box<dyn std::error::Error>> {
-    loop {
-        let (stream, _) = listener.accept().await?;
-        let state = Arc::clone(&state);
-        tokio::spawn(async move {
-            let io = TokioIo::new(stream);
-            let svc = service_fn(move |req| {
-                let state = Arc::clone(&state);
-                async move { handle_request(req, state).await }
-            });
-            let _ = hyper::server::conn::http1::Builder::new()
-                .serve_connection(io, svc)
-                .await;
-        });
-    }
-}
+    let (stop_tx, stop_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        let _ = stop_tx.send(true);
+    });
+    serve(listener, std::sync::Arc::clone(&app), stop_rx).await?;
 
-async fn handle_request(
-    req: Request<Incoming>,
-    state: SharedEngine,
-) -> Result<Response<Full<Bytes>>, Infallible> {
-    let response = match (req.method(), req.uri().path()) {
-        (&Method::GET, "/healthz") => {
-            let version = state
-                .lock()
-                .ok()
-                .and_then(|g| g.current_version().ok())
-                .unwrap_or(0);
-            json_response(
-                StatusCode::OK,
-                &json!({"ok": true, "serverVersion": version}),
-            )
-        }
-        (&Method::POST, "/v1/sync") => match req.into_body().collect().await {
-            Ok(body) => handle_sync_bytes(&body.to_bytes(), &state),
-            Err(_) => error_response(StatusCode::BAD_REQUEST, "bad_body", "unreadable body"),
-        },
-        _ => error_response(StatusCode::NOT_FOUND, "not_found", "no such route"),
-    };
-    Ok(response)
-}
-
-fn handle_sync_bytes(bytes: &[u8], state: &SharedEngine) -> Response<Full<Bytes>> {
-    match SyncFrame::decode(bytes) {
-        Ok(frame) => process_sync_frame(frame, state),
-        Err(err) => sync_error_response(&err),
-    }
-}
-
-fn process_sync_frame(frame: SyncFrame, state: &SharedEngine) -> Response<Full<Bytes>> {
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64);
-    let Ok(mut engine) = state.lock() else {
-        return error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "poisoned",
-            "authority lock poisoned",
-        );
-    };
-
-    let reply = match frame {
-        SyncFrame::Push {
-            client_id,
-            mutations,
-        } => match engine.apply_push(&client_id, &mutations, now_ms) {
-            Ok(receipt) => SyncFrame::PushAck { receipt },
-            Err(err) => return sync_error_response(&err),
-        },
-        SyncFrame::PullRequest {
-            since_version,
-            client_id,
-        } => {
-            // Version, watermark, and records are read under one lock so the bundle is a
-            // consistent snapshot: every mutation acknowledged by `last_mutation_id` is reflected
-            // in `records` or in versions the client already holds.
-            let snapshot = engine.current_version().and_then(|server_version| {
-                Ok(SyncFrame::PullDelta {
-                    server_version,
-                    last_mutation_id: engine.client_watermark(&client_id)?,
-                    records: engine.pull_since(since_version)?,
-                })
-            });
-            match snapshot {
-                Ok(delta) => delta,
-                Err(err) => return sync_error_response(&err),
-            }
-        }
-        SyncFrame::Ping { sent_at_ms } => SyncFrame::Pong { sent_at_ms },
-        // Presence fan-out arrives with the WebSocket transport (ROADMAP milestone 2).
-        presence @ SyncFrame::Presence { .. } => presence,
-        SyncFrame::PushAck { .. } | SyncFrame::PullDelta { .. } | SyncFrame::Pong { .. } => {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "unexpected_frame",
-                "server-to-client frame sent to the server",
-            );
-        }
-    };
-
-    match reply.encode() {
-        Ok(bytes) => Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", "application/octet-stream")
-            .body(Full::new(Bytes::from(bytes)))
-            .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()))),
-        Err(err) => sync_error_response(&err),
-    }
-}
-
-const fn status_for(err: &SyncError) -> StatusCode {
-    match err {
-        SyncError::InvalidFrame(_) | SyncError::Json(_) => StatusCode::BAD_REQUEST,
-        SyncError::ClockDriftExceeded { .. }
-        | SyncError::LogicalOverflow
-        | SyncError::InvalidPush(_)
-        | SyncError::MutationGap { .. } => StatusCode::UNPROCESSABLE_ENTITY,
-        SyncError::CorruptRow(_) | SyncError::UnsupportedSchema { .. } | SyncError::Sqlite(_) => {
-            StatusCode::INTERNAL_SERVER_ERROR
-        }
-    }
-}
-
-fn sync_error_response(err: &SyncError) -> Response<Full<Bytes>> {
-    error_response(status_for(err), err.code(), &err.to_string())
-}
-
-fn error_response(status: StatusCode, code: &str, message: &str) -> Response<Full<Bytes>> {
-    json_response(status, &json!({"code": code, "message": message}))
-}
-
-fn json_response(status: StatusCode, body: &serde_json::Value) -> Response<Full<Bytes>> {
-    let bytes = serde_json::to_vec(body).unwrap_or_default();
-    Response::builder()
-        .status(status)
-        .header("content-type", "application/json")
-        .body(Full::new(Bytes::from(bytes)))
-        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
-}
-
-#[cfg(test)]
-mod tests {
-    use lumen_sync_core::{Hlc, MutationEnvelope};
-
-    use super::*;
-
-    fn shared() -> SharedEngine {
-        Arc::new(Mutex::new(
-            SqliteAuthorityEngine::open_in_memory(1, 60_000).expect("engine"),
-        ))
-    }
-
-    fn now_ms() -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock")
-            .as_millis() as u64
-    }
-
-    fn mutation(client: &str, id: u64, body: &str) -> MutationEnvelope {
-        MutationEnvelope {
-            client_id: client.to_owned(),
-            mutation_id: id,
-            table: "notes".to_owned(),
-            row_id: format!("n{id}"),
-            hlc: Hlc::new(now_ms(), 0, 2),
-            patch: Some(json!({ "body": body })),
-        }
-    }
-
-    async fn body_bytes(resp: Response<Full<Bytes>>) -> Bytes {
-        resp.into_body().collect().await.expect("body").to_bytes()
-    }
-
-    async fn decode(resp: Response<Full<Bytes>>) -> SyncFrame {
-        assert_eq!(resp.status(), StatusCode::OK);
-        SyncFrame::decode(&body_bytes(resp).await).expect("frame")
-    }
-
-    async fn error_code(resp: Response<Full<Bytes>>) -> (StatusCode, String) {
-        let status = resp.status();
-        let body: serde_json::Value =
-            serde_json::from_slice(&body_bytes(resp).await).expect("json");
-        (status, body["code"].as_str().expect("code").to_owned())
-    }
-
-    #[tokio::test]
-    async fn push_then_pull_returns_acked_watermark_and_records() {
-        let state = shared();
-        let ack = decode(process_sync_frame(
-            SyncFrame::Push {
-                client_id: "c1".to_owned(),
-                mutations: vec![mutation("c1", 1, "hello edge")],
-            },
-            &state,
-        ))
-        .await;
-        let SyncFrame::PushAck { receipt } = ack else {
-            panic!("expected PushAck, got {ack:?}");
-        };
-        assert_eq!(receipt.applied_count, 1);
-        assert_eq!(receipt.last_mutation_id, 1);
-
-        let delta = decode(process_sync_frame(
-            SyncFrame::PullRequest {
-                since_version: 0,
-                client_id: "c1".to_owned(),
-            },
-            &state,
-        ))
-        .await;
-        let SyncFrame::PullDelta {
-            server_version,
-            last_mutation_id,
-            records,
-        } = delta
-        else {
-            panic!("expected PullDelta, got {delta:?}");
-        };
-        assert_eq!(server_version, 1);
-        assert_eq!(last_mutation_id, 1);
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].data, json!({"body": "hello edge"}));
-    }
-
-    #[tokio::test]
-    async fn push_errors_map_to_stable_codes() {
-        let state = shared();
-        let foreign = process_sync_frame(
-            SyncFrame::Push {
-                client_id: "c1".to_owned(),
-                mutations: vec![mutation("intruder", 1, "x")],
-            },
-            &state,
-        );
-        assert_eq!(
-            error_code(foreign).await,
-            (StatusCode::UNPROCESSABLE_ENTITY, "invalid_push".to_owned())
-        );
-
-        let empty_client = process_sync_frame(
-            SyncFrame::Push {
-                client_id: String::new(),
-                mutations: vec![],
-            },
-            &state,
-        );
-        assert_eq!(
-            error_code(empty_client).await,
-            (StatusCode::UNPROCESSABLE_ENTITY, "invalid_push".to_owned())
-        );
-
-        let gap = process_sync_frame(
-            SyncFrame::Push {
-                client_id: "c1".to_owned(),
-                mutations: vec![mutation("c1", 2, "skipped one")],
-            },
-            &state,
-        );
-        assert_eq!(
-            error_code(gap).await,
-            (StatusCode::UNPROCESSABLE_ENTITY, "mutation_gap".to_owned())
-        );
-
-        let mut rogue = mutation("c1", 1, "future");
-        rogue.hlc = Hlc::new(now_ms() + 3_600_000, 0, 2);
-        let drift = process_sync_frame(
-            SyncFrame::Push {
-                client_id: "c1".to_owned(),
-                mutations: vec![rogue],
-            },
-            &state,
-        );
-        assert_eq!(
-            error_code(drift).await,
-            (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "clock_drift_exceeded".to_owned()
-            )
-        );
-
-        let corrupt = handle_sync_bytes(b"LS\x01\x01\x00\x00\x00\x02{}", &state);
-        assert_eq!(
-            error_code(corrupt).await,
-            (StatusCode::BAD_REQUEST, "invalid_json".to_owned())
-        );
-
-        let backwards = process_sync_frame(SyncFrame::Pong { sent_at_ms: 1 }, &state);
-        assert_eq!(
-            error_code(backwards).await,
-            (StatusCode::BAD_REQUEST, "unexpected_frame".to_owned())
-        );
-
-        let watermark = state.lock().expect("lock").client_watermark("c1");
-        assert_eq!(watermark.expect("mark"), 0);
-    }
-
-    #[tokio::test]
-    async fn ping_is_answered_with_pong() {
-        let state = shared();
-        let pong = decode(process_sync_frame(
-            SyncFrame::Ping { sent_at_ms: 42 },
-            &state,
-        ))
-        .await;
-        assert_eq!(pong, SyncFrame::Pong { sent_at_ms: 42 });
-    }
+    app.authority()
+        .checkpoint()
+        .await
+        .map_err(|err| err.message)?;
+    info!("authority checkpointed; bye");
+    Ok(())
 }

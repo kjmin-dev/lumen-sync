@@ -1,0 +1,502 @@
+//! In-process tests of the HTTP and WebSocket transports, driven over real sockets.
+
+mod common;
+
+use std::time::Duration;
+
+use common::{
+    Received, TOKEN, assert_silent, mutation, post_frame, raw_http, read_reply, recv, recv_any,
+    recv_close, send, start, subscribe, try_ws_connect, ws_connect,
+};
+use lumen_sync_core::{PresenceState, SyncFrame};
+use lumen_sync_server::ServerConfig;
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+fn presence(client: &str, room: &str, x: i32) -> SyncFrame {
+    SyncFrame::Presence {
+        state: PresenceState {
+            room: room.to_owned(),
+            client_id: client.to_owned(),
+            cursor_x: x,
+            cursor_y: 0,
+            selection_id: None,
+        },
+    }
+}
+
+fn push(client: &str, ids: std::ops::RangeInclusive<u64>) -> SyncFrame {
+    SyncFrame::Push {
+        client_id: client.to_owned(),
+        mutations: ids
+            .map(|id| mutation(client, id, &format!("{client}-r{id}")))
+            .collect(),
+    }
+}
+
+fn delta_rows(frame: &SyncFrame) -> (u64, u64, Vec<String>, bool) {
+    let SyncFrame::PullDelta {
+        server_version,
+        last_mutation_id,
+        records,
+        has_more,
+    } = frame
+    else {
+        panic!("expected pullDelta, got {frame:?}");
+    };
+    (
+        *server_version,
+        *last_mutation_id,
+        records.iter().map(|r| r.row_id.clone()).collect(),
+        *has_more,
+    )
+}
+
+#[tokio::test]
+async fn http_rejects_unauthorized_foreign_oversized_and_slow_requests() {
+    let server = start(ServerConfig {
+        auth_token: Some(TOKEN.to_owned()),
+        cors_origins: vec!["https://app.example".to_owned()],
+        max_body_bytes: 2_048,
+        body_timeout: Duration::from_millis(200),
+        ..ServerConfig::default()
+    })
+    .await;
+    let addr = server.addr;
+    let auth = format!("Authorization: Bearer {TOKEN}\r\n");
+    let ping = SyncFrame::Ping { sent_at_ms: 7 };
+
+    let anonymous = post_frame(addr, &ping, "").await;
+    assert_eq!(
+        (anonymous.status, anonymous.code()),
+        (401, "unauthorized".to_owned())
+    );
+    assert_eq!(anonymous.header("www-authenticate"), Some("Bearer"));
+
+    let ok = post_frame(addr, &ping, &auth).await;
+    assert_eq!(ok.frame(), SyncFrame::Pong { sent_at_ms: 7 });
+
+    let foreign = post_frame(
+        addr,
+        &ping,
+        &format!("{auth}Origin: https://evil.example\r\n"),
+    )
+    .await;
+    assert_eq!(
+        (foreign.status, foreign.code()),
+        (403, "origin_not_allowed".to_owned())
+    );
+
+    let allowed = post_frame(
+        addr,
+        &ping,
+        &format!("{auth}Origin: https://app.example\r\n"),
+    )
+    .await;
+    assert_eq!(allowed.status, 200);
+    assert_eq!(
+        allowed.header("access-control-allow-origin"),
+        Some("https://app.example")
+    );
+    assert_eq!(allowed.header("vary"), Some("Origin"));
+
+    let preflight = raw_http(
+        addr,
+        b"OPTIONS /v1/sync HTTP/1.1\r\nHost: x\r\nConnection: close\r\nOrigin: https://app.example\r\nAccess-Control-Request-Method: POST\r\n\r\n",
+    )
+    .await;
+    assert_eq!(preflight.status, 204);
+    assert_eq!(
+        preflight.header("access-control-allow-origin"),
+        Some("https://app.example")
+    );
+    assert!(
+        preflight
+            .header("access-control-allow-headers")
+            .is_some_and(|h| h.contains("authorization"))
+    );
+    let foreign_preflight = raw_http(
+        addr,
+        b"OPTIONS /v1/sync HTTP/1.1\r\nHost: x\r\nConnection: close\r\nOrigin: https://evil.example\r\n\r\n",
+    )
+    .await;
+    assert_eq!(foreign_preflight.status, 403);
+
+    let text = raw_http(
+        addr,
+        format!("POST /v1/sync HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{auth}Content-Type: text/plain\r\nContent-Length: 2\r\n\r\nhi").as_bytes(),
+    )
+    .await;
+    assert_eq!(
+        (text.status, text.code()),
+        (415, "unsupported_media_type".to_owned())
+    );
+
+    let declared = raw_http(
+        addr,
+        format!("POST /v1/sync HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{auth}Content-Type: application/octet-stream\r\nContent-Length: 4096\r\n\r\n").as_bytes(),
+    )
+    .await;
+    assert_eq!(
+        (declared.status, declared.code()),
+        (413, "payload_too_large".to_owned())
+    );
+
+    let mut chunked = format!("POST /v1/sync HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{auth}Content-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n\r\nbb8\r\n").into_bytes();
+    chunked.extend(std::iter::repeat_n(b'x', 3_000));
+    chunked.extend_from_slice(b"\r\n0\r\n\r\n");
+    let streamed = raw_http(addr, &chunked).await;
+    assert_eq!(
+        (streamed.status, streamed.code()),
+        (413, "payload_too_large".to_owned())
+    );
+
+    // Headers promise 100 bytes, only 10 arrive: the body timeout answers instead of waiting.
+    let mut slow = TcpStream::connect(addr).await.expect("connect");
+    slow.write_all(format!("POST /v1/sync HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{auth}Content-Type: application/octet-stream\r\nContent-Length: 100\r\n\r\n0123456789").as_bytes())
+        .await
+        .expect("write");
+    let timed_out = read_reply(&mut slow).await.expect("reply");
+    assert_eq!(
+        (timed_out.status, timed_out.code()),
+        (408, "body_timeout".to_owned())
+    );
+
+    let wrong_method = raw_http(
+        addr,
+        format!("GET /v1/sync HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{auth}\r\n").as_bytes(),
+    )
+    .await;
+    assert_eq!(wrong_method.status, 405);
+    let missing = raw_http(
+        addr,
+        b"GET /nope HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(missing.status, 404);
+    let health = raw_http(
+        addr,
+        b"GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(health.status, 200, "health checks need no token");
+}
+
+#[tokio::test]
+async fn websocket_streams_deltas_from_any_transport_and_fans_presence_out_per_room() {
+    let server = start(ServerConfig::default()).await;
+    let addr = server.addr;
+    let mut a = ws_connect(addr, &[]).await;
+    let mut b = ws_connect(addr, &[]).await;
+    let mut c = ws_connect(addr, &[]).await;
+
+    for (ws, client) in [(&mut a, "a"), (&mut b, "b"), (&mut c, "c")] {
+        send(ws, &subscribe(client, 0)).await;
+        assert_eq!(delta_rows(&recv(ws).await), (0, 0, vec![], false));
+    }
+
+    // Presence: sending to a room joins it; frames reach the other members only. A ping round
+    // trip after each join proves the session processed it before the next step.
+    for (ws, client, room) in [(&mut b, "b", "board-1"), (&mut c, "c", "board-2")] {
+        send(ws, &presence(client, room, 1)).await;
+        send(ws, &SyncFrame::Ping { sent_at_ms: 0 }).await;
+        assert_eq!(recv(ws).await, SyncFrame::Pong { sent_at_ms: 0 });
+    }
+    send(&mut a, &presence("a", "board-1", 42)).await;
+    let SyncFrame::Presence { state } = recv(&mut b).await else {
+        panic!("expected presence");
+    };
+    assert_eq!((state.client_id.as_str(), state.cursor_x), ("a", 42));
+    // `a` may still receive `b`'s announcement if its own join was processed before that event
+    // reached its session (presence is ephemeral, so either is fine), but never its own.
+    send(&mut a, &SyncFrame::Ping { sent_at_ms: 1 }).await;
+    loop {
+        match recv(&mut a).await {
+            SyncFrame::Pong { sent_at_ms: 1 } => break,
+            SyncFrame::Presence { state } => assert_eq!(state.client_id, "b"),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    // A push over the socket: ack, then the delta it produced, to the pusher and every
+    // subscriber. Nobody received presence they should not have.
+    send(&mut a, &push("a", 1..=2)).await;
+    let SyncFrame::PushAck { receipt } = recv(&mut a).await else {
+        panic!("expected pushAck");
+    };
+    assert_eq!(receipt.applied_count, 2);
+    assert_eq!(
+        delta_rows(&recv(&mut a).await),
+        (2, 2, vec!["a-r1".into(), "a-r2".into()], false)
+    );
+    assert_eq!(
+        delta_rows(&recv(&mut b).await),
+        (2, 0, vec!["a-r1".into(), "a-r2".into()], false)
+    );
+    assert_eq!(
+        delta_rows(&recv(&mut c).await),
+        (2, 0, vec!["a-r1".into(), "a-r2".into()], false)
+    );
+
+    // A push over HTTP wakes the sockets too.
+    let ack = post_frame(addr, &push("d", 1..=1), "").await;
+    assert!(matches!(ack.frame(), SyncFrame::PushAck { .. }));
+    assert_eq!(
+        delta_rows(&recv(&mut a).await),
+        (3, 2, vec!["d-r1".into()], false)
+    );
+    assert_eq!(delta_rows(&recv(&mut b).await).2, vec!["d-r1".to_owned()]);
+
+    // Pings are answered in order with everything else.
+    send(&mut a, &SyncFrame::Ping { sent_at_ms: 99 }).await;
+    assert_eq!(recv(&mut a).await, SyncFrame::Pong { sent_at_ms: 99 });
+    assert_eq!(delta_rows(&recv(&mut c).await).2, vec!["d-r1".to_owned()]);
+    // `c` is in another room: it never saw `a`'s presence, and `a` never saw its own.
+    assert_silent(&mut c, Duration::from_millis(100)).await;
+}
+
+#[tokio::test]
+async fn websocket_pages_catch_up_and_retires_only_on_the_last_page() {
+    let server = start(ServerConfig {
+        max_pull_records: 2,
+        ..ServerConfig::default()
+    })
+    .await;
+    assert!(matches!(
+        post_frame(server.addr, &push("w", 1..=5), "").await.frame(),
+        SyncFrame::PushAck { .. }
+    ));
+
+    let mut ws = ws_connect(server.addr, &[]).await;
+    send(&mut ws, &subscribe("w", 0)).await;
+    let pages = [
+        recv(&mut ws).await,
+        recv(&mut ws).await,
+        recv(&mut ws).await,
+    ]
+    .map(|f| delta_rows(&f));
+    assert_eq!(pages[0], (2, 5, vec!["w-r1".into(), "w-r2".into()], true));
+    assert_eq!(pages[1], (4, 5, vec!["w-r3".into(), "w-r4".into()], true));
+    assert_eq!(pages[2], (5, 5, vec!["w-r5".into()], false));
+
+    // A retry changes nothing and sends nothing beyond its ack.
+    send(&mut ws, &push("w", 1..=5)).await;
+    let SyncFrame::PushAck { receipt } = recv(&mut ws).await else {
+        panic!("expected pushAck");
+    };
+    assert_eq!((receipt.applied_count, receipt.deduplicated_count), (0, 5));
+    assert_silent(&mut ws, Duration::from_millis(100)).await;
+}
+
+#[tokio::test]
+async fn websocket_reports_client_errors_and_closes_on_protocol_violations() {
+    let server = start(ServerConfig::default()).await;
+    let mut ws = ws_connect(server.addr, &[]).await;
+    send(&mut ws, &subscribe("e", 0)).await;
+    recv(&mut ws).await;
+
+    // A rejected push is reported and the session stays usable.
+    send(&mut ws, &push("e", 3..=3)).await;
+    assert!(matches!(recv(&mut ws).await, SyncFrame::Error { code, .. } if code == "mutation_gap"));
+    send(
+        &mut ws,
+        &SyncFrame::PullRequest {
+            since_version: 50,
+            client_id: "e".into(),
+        },
+    )
+    .await;
+    assert!(
+        matches!(recv(&mut ws).await, SyncFrame::Error { code, .. } if code == "version_ahead")
+    );
+    send(&mut ws, &SyncFrame::Pong { sent_at_ms: 1 }).await;
+    assert!(
+        matches!(recv(&mut ws).await, SyncFrame::Error { code, .. } if code == "unexpected_frame")
+    );
+    send(&mut ws, &SyncFrame::Ping { sent_at_ms: 5 }).await;
+    assert_eq!(recv(&mut ws).await, SyncFrame::Pong { sent_at_ms: 5 });
+
+    // Speaking for another client is a policy violation.
+    send(&mut ws, &push("someone-else", 1..=1)).await;
+    assert!(
+        matches!(recv(&mut ws).await, SyncFrame::Error { code, .. } if code == "session_bound")
+    );
+    assert_eq!(
+        recv_close(&mut ws).await.map(|f| f.code),
+        Some(CloseCode::Policy)
+    );
+
+    let mut text = ws_connect(server.addr, &[]).await;
+    futures_util::SinkExt::send(&mut text, Message::text("hello"))
+        .await
+        .expect("send");
+    assert!(
+        matches!(recv(&mut text).await, SyncFrame::Error { code, .. } if code == "invalid_frame")
+    );
+    assert_eq!(
+        recv_close(&mut text).await.map(|f| f.code),
+        Some(CloseCode::Unsupported)
+    );
+
+    let mut garbage = ws_connect(server.addr, &[]).await;
+    futures_util::SinkExt::send(
+        &mut garbage,
+        Message::binary(b"LS\x01\x01\x00\x00\x00\x02{}".to_vec()),
+    )
+    .await
+    .expect("send");
+    assert!(
+        matches!(recv(&mut garbage).await, SyncFrame::Error { code, .. } if code == "invalid_json")
+    );
+    assert_eq!(
+        recv_close(&mut garbage).await.map(|f| f.code),
+        Some(CloseCode::Protocol)
+    );
+}
+
+#[tokio::test]
+async fn websocket_upgrade_checks_token_origin_and_subprotocol() {
+    let server = start(ServerConfig {
+        auth_token: Some(TOKEN.to_owned()),
+        ..ServerConfig::default()
+    })
+    .await;
+    let addr = server.addr;
+    let protocols = format!("lumen-sync.v1, lumen-sync.bearer.{TOKEN}");
+
+    let anonymous = try_ws_connect(addr, &[]).await.expect_err("token required");
+    assert!(anonymous.to_string().contains("401"), "{anonymous}");
+    let wrong = try_ws_connect(
+        addr,
+        &[(
+            "sec-websocket-protocol",
+            "lumen-sync.v1, lumen-sync.bearer.wrong-token-0000000",
+        )],
+    )
+    .await
+    .expect_err("wrong token");
+    assert!(wrong.to_string().contains("401"), "{wrong}");
+    let foreign = try_ws_connect(
+        addr,
+        &[
+            ("sec-websocket-protocol", &protocols),
+            ("origin", "https://evil.example"),
+        ],
+    )
+    .await
+    .expect_err("cross-site hijack");
+    assert!(foreign.to_string().contains("403"), "{foreign}");
+
+    // The echoed subprotocol is the protocol name, never the token.
+    let mut request =
+        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!(
+            "ws://{addr}/v1/ws"
+        ))
+        .expect("request");
+    request
+        .headers_mut()
+        .insert("sec-websocket-protocol", protocols.parse().expect("header"));
+    let (mut ws, response) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("authorized");
+    assert_eq!(
+        response.headers()["sec-websocket-protocol"],
+        "lumen-sync.v1"
+    );
+    send(&mut ws, &SyncFrame::Ping { sent_at_ms: 1 }).await;
+    assert_eq!(recv(&mut ws).await, SyncFrame::Pong { sent_at_ms: 1 });
+
+    let bearer = format!("Bearer {TOKEN}");
+    let mut header_auth = ws_connect(addr, &[("authorization", &bearer)]).await;
+    send(&mut header_auth, &SyncFrame::Ping { sent_at_ms: 2 }).await;
+    assert_eq!(
+        recv(&mut header_auth).await,
+        SyncFrame::Pong { sent_at_ms: 2 }
+    );
+}
+
+#[tokio::test]
+async fn connection_limit_counts_websocket_sessions_until_they_end() {
+    let server = start(ServerConfig {
+        max_connections: 1,
+        ..ServerConfig::default()
+    })
+    .await;
+    let mut ws = ws_connect(server.addr, &[]).await;
+    send(&mut ws, &SyncFrame::Ping { sent_at_ms: 1 }).await;
+    recv(&mut ws).await;
+
+    let mut excess = TcpStream::connect(server.addr).await.expect("tcp accept");
+    excess
+        .write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .await
+        .ok();
+    assert!(
+        read_reply(&mut excess).await.is_none(),
+        "excess connection must be closed unanswered"
+    );
+
+    drop(ws);
+    // The permit is released once the session task notices the closed socket.
+    let mut answered = false;
+    for _ in 0..50 {
+        let mut probe = TcpStream::connect(server.addr).await.expect("connect");
+        probe
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            .await
+            .ok();
+        if read_reply(&mut probe)
+            .await
+            .is_some_and(|r| r.status == 200)
+        {
+            answered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(answered, "permit was not released after the session ended");
+}
+
+#[tokio::test]
+async fn idle_sessions_time_out_and_shutdown_says_going_away() {
+    let server = start(ServerConfig {
+        ws_idle_timeout: Duration::from_millis(150),
+        shutdown_grace: Duration::from_secs(2),
+        ..ServerConfig::default()
+    })
+    .await;
+    let mut idle = ws_connect(server.addr, &[]).await;
+    let close = recv_close(&mut idle).await.expect("close frame");
+    assert_eq!(
+        (close.code, close.reason.as_str()),
+        (CloseCode::Away, "idle timeout")
+    );
+
+    let mut busy = ws_connect(server.addr, &[]).await;
+    send(&mut busy, &SyncFrame::Ping { sent_at_ms: 1 }).await;
+    recv(&mut busy).await;
+    server.stop.send(true).expect("stop");
+    match recv_any(&mut busy).await {
+        Received::Closed(Some(frame)) => {
+            assert_eq!(
+                (frame.code, frame.reason.as_str()),
+                (CloseCode::Away, "server shutting down")
+            );
+        }
+        other => panic!(
+            "expected a close frame, got {}",
+            matches!(other, Received::Frame(_))
+        ),
+    }
+    tokio::time::timeout(Duration::from_secs(3), server.task)
+        .await
+        .expect("serve returns after draining")
+        .expect("join")
+        .expect("serve");
+    assert!(
+        TcpStream::connect(server.addr).await.is_err(),
+        "listener is closed"
+    );
+}
