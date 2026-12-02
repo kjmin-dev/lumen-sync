@@ -1,0 +1,148 @@
+//! Byte-exact `LS` frame fixtures shared with `packages/core/test/wire.test.ts`.
+//!
+//! Regenerate after an intentional wire change with
+//! `LUMEN_SYNC_BLESS=1 cargo test -p lumen-sync-core --test wire_fixtures`.
+
+use std::fmt::Write as _;
+use std::path::PathBuf;
+
+use lumen_sync_core::{DeltaRecord, Hlc, MutationEnvelope, PresenceState, PushReceipt, SyncFrame};
+use serde_json::json;
+
+fn fixtures() -> Vec<(&'static str, SyncFrame)> {
+    vec![
+        (
+            "push",
+            SyncFrame::Push {
+                client_id: "client-a".to_owned(),
+                mutations: vec![
+                    MutationEnvelope {
+                        client_id: "client-a".to_owned(),
+                        mutation_id: 1,
+                        table: "issues".to_owned(),
+                        row_id: "iss-1".to_owned(),
+                        hlc: Hlc::new(1_764_590_000_000, 2, 101),
+                        patch: Some(json!({"title": "Wire parity", "done": false, "rank": 1.5})),
+                    },
+                    MutationEnvelope {
+                        client_id: "client-a".to_owned(),
+                        mutation_id: 2,
+                        table: "issues".to_owned(),
+                        row_id: "iss-0".to_owned(),
+                        hlc: Hlc::new(1_764_590_000_001, 0, 101),
+                        patch: None,
+                    },
+                ],
+            },
+        ),
+        (
+            "push_ack",
+            SyncFrame::PushAck {
+                receipt: PushReceipt {
+                    server_version: 9,
+                    last_mutation_id: 2,
+                    applied_count: 1,
+                    deduplicated_count: 1,
+                },
+            },
+        ),
+        (
+            "pull_request",
+            SyncFrame::PullRequest {
+                since_version: 7,
+                client_id: "client-b".to_owned(),
+            },
+        ),
+        (
+            "pull_delta",
+            SyncFrame::PullDelta {
+                server_version: 9,
+                last_mutation_id: 2,
+                records: vec![
+                    DeltaRecord {
+                        server_version: 8,
+                        table: "issues".to_owned(),
+                        row_id: "iss-0".to_owned(),
+                        hlc: Hlc::new(1_764_590_000_001, 0, 101),
+                        deleted: true,
+                        data: json!({}),
+                    },
+                    DeltaRecord {
+                        server_version: 9,
+                        table: "issues".to_owned(),
+                        row_id: "iss-1".to_owned(),
+                        hlc: Hlc::new(1_764_590_000_000, 2, 101),
+                        deleted: false,
+                        data: json!({"done": false, "note": null, "rank": 1.5, "title": "Wire parity"}),
+                    },
+                ],
+            },
+        ),
+        (
+            "presence",
+            SyncFrame::Presence {
+                state: PresenceState {
+                    room: "board-1".to_owned(),
+                    client_id: "client-a".to_owned(),
+                    cursor_x: -12,
+                    cursor_y: 480,
+                    selection_id: None,
+                },
+            },
+        ),
+        (
+            "ping",
+            SyncFrame::Ping {
+                sent_at_ms: 1_764_590_000_123,
+            },
+        ),
+        (
+            "pong",
+            SyncFrame::Pong {
+                sent_at_ms: 1_764_590_000_123,
+            },
+        ),
+    ]
+}
+
+fn fixture_path(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/wire")
+        .join(format!("{name}.hex"))
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2 + 1);
+    for b in bytes {
+        write!(out, "{b:02x}").expect("write");
+    }
+    out.push('\n');
+    out
+}
+
+fn from_hex(text: &str) -> Vec<u8> {
+    let text = text.trim();
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).expect("hex"))
+        .collect()
+}
+
+#[test]
+fn frames_match_shared_byte_fixtures() {
+    let bless = std::env::var_os("LUMEN_SYNC_BLESS").is_some();
+    for (name, frame) in fixtures() {
+        let encoded = frame.encode().expect("encode");
+        let path = fixture_path(name);
+        if bless {
+            std::fs::write(&path, to_hex(&encoded)).expect("write fixture");
+            continue;
+        }
+        let stored = from_hex(&std::fs::read_to_string(&path).expect("read fixture"));
+        assert_eq!(
+            encoded, stored,
+            "{name}: encoding drifted from fixtures/wire/{name}.hex"
+        );
+        assert_eq!(SyncFrame::decode(&stored).expect("decode"), frame, "{name}");
+    }
+}

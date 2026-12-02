@@ -1,0 +1,132 @@
+import { readFileSync } from 'node:fs';
+import { describe, expect, it } from 'vitest';
+import { decodeFrame, encodeFrame, FrameDecodeError, type SyncFrame } from '../src/index.js';
+
+/** Expected frames for the byte fixtures written by `crates/lumen-sync-core/tests/wire_fixtures.rs`. */
+const FIXTURES: Readonly<Record<string, SyncFrame>> = {
+  push: {
+    kind: 'push',
+    clientId: 'client-a',
+    mutations: [
+      {
+        clientId: 'client-a',
+        mutationId: 1,
+        table: 'issues',
+        rowId: 'iss-1',
+        hlc: { wallMs: 1_764_590_000_000, logical: 2, nodeId: 101 },
+        patch: { done: false, rank: 1.5, title: 'Wire parity' },
+      },
+      {
+        clientId: 'client-a',
+        mutationId: 2,
+        table: 'issues',
+        rowId: 'iss-0',
+        hlc: { wallMs: 1_764_590_000_001, logical: 0, nodeId: 101 },
+        patch: null,
+      },
+    ],
+  },
+  push_ack: {
+    kind: 'pushAck',
+    receipt: { serverVersion: 9, lastMutationId: 2, appliedCount: 1, deduplicatedCount: 1 },
+  },
+  pull_request: { kind: 'pullRequest', sinceVersion: 7, clientId: 'client-b' },
+  pull_delta: {
+    kind: 'pullDelta',
+    serverVersion: 9,
+    lastMutationId: 2,
+    records: [
+      {
+        serverVersion: 8,
+        table: 'issues',
+        rowId: 'iss-0',
+        hlc: { wallMs: 1_764_590_000_001, logical: 0, nodeId: 101 },
+        deleted: true,
+        data: {},
+      },
+      {
+        serverVersion: 9,
+        table: 'issues',
+        rowId: 'iss-1',
+        hlc: { wallMs: 1_764_590_000_000, logical: 2, nodeId: 101 },
+        deleted: false,
+        data: { done: false, note: null, rank: 1.5, title: 'Wire parity' },
+      },
+    ],
+  },
+  presence: {
+    kind: 'presence',
+    state: { room: 'board-1', clientId: 'client-a', cursorX: -12, cursorY: 480, selectionId: null },
+  },
+  ping: { kind: 'ping', sentAtMs: 1_764_590_000_123 },
+  pong: { kind: 'pong', sentAtMs: 1_764_590_000_123 },
+};
+
+function fixtureBytes(name: string): Uint8Array {
+  const hex = readFileSync(new URL(`../../../fixtures/wire/${name}.hex`, import.meta.url), 'utf8');
+  const digits = hex.trim();
+  const out = new Uint8Array(digits.length / 2);
+  for (let i = 0; i < out.length; i += 1) {
+    out[i] = Number.parseInt(digits.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function frameWith(payload: string, tag: number): Uint8Array {
+  const body = new TextEncoder().encode(payload);
+  const out = new Uint8Array(8 + body.length);
+  out.set([0x4c, 0x53, 1, tag]);
+  new DataView(out.buffer).setUint32(4, body.length, false);
+  out.set(body, 8);
+  return out;
+}
+
+describe('LS frame codec parity with lumen_sync_core::SyncFrame', () => {
+  for (const [name, frame] of Object.entries(FIXTURES)) {
+    it(`decodes and re-encodes the Rust ${name} fixture byte-for-byte`, () => {
+      const bytes = fixtureBytes(name);
+      expect(decodeFrame(bytes)).toEqual(frame);
+      expect(encodeFrame(frame)).toEqual(bytes);
+    });
+  }
+
+  it('decodes frames that sit at a non-zero offset of a larger buffer', () => {
+    const bytes = fixtureBytes('ping');
+    const padded = new Uint8Array(bytes.length + 3);
+    padded.set(bytes, 3);
+    expect(decodeFrame(padded.subarray(3))).toEqual(FIXTURES['ping']);
+  });
+
+  describe('rejects corrupt frames', () => {
+    const good = fixtureBytes('ping');
+    const corrupt: readonly [string, Uint8Array][] = [
+      ['short', good.subarray(0, 7)],
+      ['magic', Uint8Array.from([0x4c, 0x54, ...good.subarray(2)])],
+      ['version', Uint8Array.from([0x4c, 0x53, 2, ...good.subarray(3)])],
+      ['length', good.subarray(0, good.length - 1)],
+      ['tag', Uint8Array.from([0x4c, 0x53, 1, 7, ...good.subarray(4)])],
+      ['json', frameWith('{nope', 6)],
+      ['kind', frameWith('{"kind":"teleport"}', 6)],
+      ['unsafe int', frameWith('{"kind":"ping","sentAtMs":9007199254740993}', 6)],
+      ['negative', frameWith('{"kind":"ping","sentAtMs":-1}', 6)],
+      [
+        'nested field',
+        frameWith(
+          '{"kind":"pullDelta","serverVersion":1,"lastMutationId":0,"records":[{"serverVersion":1,"table":"t","rowId":"r","hlc":{"wallMs":1,"logical":0,"nodeId":1},"deleted":false,"data":{"x":{"y":1}}}]}',
+          4,
+        ),
+      ],
+      [
+        'logical overflow',
+        frameWith(
+          '{"kind":"pullDelta","serverVersion":1,"lastMutationId":0,"records":[{"serverVersion":1,"table":"t","rowId":"r","hlc":{"wallMs":1,"logical":65536,"nodeId":1},"deleted":false,"data":{}}]}',
+          4,
+        ),
+      ],
+    ];
+
+    it.each(corrupt)('%s', (_label, bytes) => {
+      expect(() => decodeFrame(bytes)).toThrow(FrameDecodeError);
+    });
+  });
+});
