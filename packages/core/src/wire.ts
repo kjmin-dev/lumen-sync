@@ -37,10 +37,14 @@ export type SyncFrame =
       readonly serverVersion: number;
       readonly lastMutationId: number;
       readonly records: readonly AuthoritativeDelta[];
+      /** More pages follow; keep pulling from `serverVersion` (see `docs/design.md` §6). */
+      readonly hasMore: boolean;
     }
   | { readonly kind: 'presence'; readonly state: PresenceState }
   | { readonly kind: 'ping'; readonly sentAtMs: number }
-  | { readonly kind: 'pong'; readonly sentAtMs: number };
+  | { readonly kind: 'pong'; readonly sentAtMs: number }
+  /** Rejection on streaming transports; `code` matches the HTTP binding's error codes. */
+  | { readonly kind: 'error'; readonly code: string; readonly message: string };
 
 export type SyncFrameKind = SyncFrame['kind'];
 
@@ -52,6 +56,7 @@ export const FRAME_TAGS: { readonly [K in SyncFrameKind]: number } = {
   presence: 5,
   ping: 6,
   pong: 7,
+  error: 8,
 };
 
 export class FrameDecodeError extends Error {
@@ -236,6 +241,7 @@ function parseFrame(value: unknown): SyncFrame {
         serverVersion: uint(obj, 'serverVersion', 'frame'),
         lastMutationId: uint(obj, 'lastMutationId', 'frame'),
         records: array(obj, 'records', 'frame').map((r, i) => parseDelta(r, `frame.records[${i}]`)),
+        hasMore: bool(obj, 'hasMore', 'frame'),
       };
     case 'presence': {
       const state = expectObject(obj['state'], 'frame.state');
@@ -257,6 +263,8 @@ function parseFrame(value: unknown): SyncFrame {
     case 'ping':
     case 'pong':
       return { kind, sentAtMs: uint(obj, 'sentAtMs', 'frame') };
+    case 'error':
+      return { kind, code: str(obj, 'code', 'frame'), message: str(obj, 'message', 'frame') };
     default:
       throw new FrameDecodeError(`unknown frame kind ${JSON.stringify(kind)}`);
   }

@@ -76,6 +76,7 @@ fn fixtures() -> Vec<(&'static str, SyncFrame)> {
                         data: json!({"done": false, "note": null, "rank": 1.5, "title": "Wire parity"}),
                     },
                 ],
+                has_more: true,
             },
         ),
         (
@@ -100,6 +101,13 @@ fn fixtures() -> Vec<(&'static str, SyncFrame)> {
             "pong",
             SyncFrame::Pong {
                 sent_at_ms: 1_764_590_000_123,
+            },
+        ),
+        (
+            "error",
+            SyncFrame::Error {
+                code: "mutation_gap".to_owned(),
+                message: "expected mutation_id 3, received 5".to_owned(),
             },
         ),
     ]
