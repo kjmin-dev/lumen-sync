@@ -34,7 +34,7 @@ Run the standalone Rust SQLite sync daemon:
 cargo run -p lumen-sync-server -- --db :memory: --listen 127.0.0.1:4480
 ```
 
-Launch the split-screen chaos playground:
+Launch the split-screen chaos playground against that server (Vite proxies `/v1` and `/healthz` to `127.0.0.1:4480`; set `LUMEN_SYNC_SERVER` to point elsewhere):
 
 ```sh
 pnpm dev:console
@@ -43,14 +43,15 @@ pnpm dev:console
 ## Optimistic mutators and deterministic rebase
 
 ```ts
-import { SyncEngine } from '@lumen-sync/core';
+import { HttpSyncTransport, SyncEngine, syncOnce } from '@lumen-sync/core';
 
-const engine = new SyncEngine('client-alpha', 101);
+// Until replica persistence lands, use a fresh client id per engine instance.
+const engine = new SyncEngine(`client-${crypto.randomUUID()}`, 101);
 engine.mutate('issues', 'iss-1', { title: 'Offline write', done: false });
 
-// When server deltas arrive, acknowledged mutations are retired and unacknowledged
-// local mutations replay cleanly over the server's authoritative base state.
-engine.rebase(serverPullBundle);
+// Push pending mutations, pull authoritative deltas, and rebase: acknowledged mutations are
+// retired and unacknowledged local mutations replay over the server's authoritative base state.
+await syncOnce(engine, new HttpSyncTransport('http://127.0.0.1:4480'));
 ```
 
 ## License

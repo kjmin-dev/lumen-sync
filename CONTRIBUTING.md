@@ -19,3 +19,9 @@ mise run check
 ```
 
 Read [AGENTS.md](AGENTS.md) and [docs/design.md](docs/design.md) before modifying HLC ordering, watermark transactions, or `SyncFrame` wire tags.
+
+After an intentional `SyncFrame` wire change, regenerate the shared byte fixtures and commit them with the Rust and TypeScript codec changes:
+
+```sh
+LUMEN_SYNC_BLESS=1 cargo test -p lumen-sync-core --test wire_fixtures
+```

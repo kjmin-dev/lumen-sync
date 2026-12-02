@@ -28,6 +28,13 @@ mise install
 mise run check
 ```
 
+동기화 서버와 분할 화면 콘솔 실행(Vite가 `/v1`, `/healthz`를 `127.0.0.1:4480`으로 프록시하며, `LUMEN_SYNC_SERVER`로 변경 가능):
+
+```sh
+cargo run -p lumen-sync-server -- --db :memory: --listen 127.0.0.1:4480
+pnpm dev:console
+```
+
 ## 라이선스
 
 [MIT](LICENSE)
