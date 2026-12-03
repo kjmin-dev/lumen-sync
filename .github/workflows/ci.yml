@@ -58,4 +58,7 @@ jobs:
         with:
           install_args: rust node pnpm
       - uses: Swatinem/rust-cache@v2
+      - run: mise run install
+      # System libraries for headless Chromium (the OPFS persistence suite).
+      - run: pnpm --filter @lumen-sync/opfs exec playwright install-deps chromium
       - run: mise run check:e2e

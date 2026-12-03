@@ -52,9 +52,14 @@ run = [
 ]
 
 [tasks."check:e2e"]
-description = "Run TypeScript replicas against a real lumen-sync-server process"
+description = "Run TypeScript replicas (Node and headless Chromium) against a real lumen-sync-server process"
 depends = ["install"]
-run = ["cargo build -p lumen-sync-server", "pnpm exec vitest run --config vitest.e2e.config.ts"]
+run = [
+  "cargo build -p lumen-sync-server",
+  "pnpm --filter @lumen-sync/core --filter @lumen-sync/opfs run build",
+  "pnpm --filter @lumen-sync/opfs exec playwright install --only-shell chromium",
+  "pnpm exec vitest run --config vitest.e2e.config.ts",
+]
 
 [tasks.bench]
 description = "Measure the docs/design.md timing gates (machine-dependent; not run in CI)"
