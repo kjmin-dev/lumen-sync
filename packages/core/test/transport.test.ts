@@ -44,7 +44,13 @@ describe('HttpSyncTransport', () => {
         );
       }
       return Promise.resolve(
-        respond({ kind: 'pullDelta', serverVersion: 1, lastMutationId: 1, records: [] }),
+        respond({
+          kind: 'pullDelta',
+          serverVersion: 1,
+          lastMutationId: 1,
+          records: [],
+          hasMore: false,
+        }),
       );
     };
     const transport = new HttpSyncTransport('http://authority.test/', { fetch: fetchImpl });
@@ -56,6 +62,7 @@ describe('HttpSyncTransport', () => {
       serverVersion: 1,
       lastMutationId: 1,
       records: [],
+      hasMore: false,
     });
     expect(seen.map((s) => s.url)).toEqual([
       'http://authority.test/v1/sync',
@@ -84,6 +91,17 @@ describe('HttpSyncTransport', () => {
     await expect(transport.pull('c1', 0)).rejects.toMatchObject({ code: 'unexpected_frame' });
   });
 });
+
+function row(serverVersion: number) {
+  return {
+    serverVersion,
+    table: 't',
+    rowId: `r${serverVersion - 1}`,
+    hlc: { wallMs: 1_000, logical: 0, nodeId: 1 },
+    deleted: false,
+    data: { i: serverVersion - 1 },
+  };
+}
 
 describe('syncOnce', () => {
   it('retires pending mutations only through the pull, and keeps edits made mid-flight', async () => {
@@ -135,6 +153,65 @@ describe('syncOnce', () => {
       { id: 'r1', v: 1 },
       { id: 'r2', v: 2 },
     ]);
+  });
+
+  it('pushes long queues in batches and pulls every page before retiring', async () => {
+    const engine = new SyncEngine('c1', 1);
+    for (let i = 0; i < 5; i += 1) engine.mutate('t', `r${i}`, { i }, 1_000 + i);
+    const pushes: number[][] = [];
+    const pulls: number[] = [];
+    const pendingAtPull: number[] = [];
+    const transport: SyncTransport = {
+      push(_clientId, mutations) {
+        pushes.push(mutations.map((m) => m.mutationId));
+        const last = mutations.at(-1)?.mutationId ?? 0;
+        return Promise.resolve({
+          serverVersion: last,
+          lastMutationId: last,
+          appliedCount: mutations.length,
+          deduplicatedCount: 1,
+        });
+      },
+      pull(_clientId, sinceVersion) {
+        pulls.push(sinceVersion);
+        pendingAtPull.push(engine.getStatus().pendingCount);
+        const records = [row(sinceVersion + 1), row(sinceVersion + 2)].filter(
+          (r) => r.serverVersion <= 5,
+        );
+        const through = records.at(-1)?.serverVersion ?? sinceVersion;
+        return Promise.resolve({
+          serverVersion: through,
+          lastMutationId: 5,
+          records,
+          hasMore: through < 5,
+        });
+      },
+    };
+
+    const result = await syncOnce(engine, transport, () => 2_000, { maxPushBatch: 2 });
+    expect(pushes).toEqual([[1, 2], [3, 4], [5]]);
+    expect(result.receipt).toEqual({
+      serverVersion: 5,
+      lastMutationId: 5,
+      appliedCount: 5,
+      deduplicatedCount: 3,
+    });
+    expect(pulls).toEqual([0, 2, 4]);
+    // Partial pages report the watermark, yet nothing is retired until the last page.
+    expect(pendingAtPull).toEqual([5, 5, 5]);
+    expect(result.pages).toBe(3);
+    expect(engine.getStatus()).toMatchObject({ pendingCount: 0, serverVersion: 5 });
+    expect(engine.queryTable('t')).toHaveLength(5);
+  });
+
+  it('refuses a partial page that does not advance', async () => {
+    const engine = new SyncEngine('c1', 1);
+    const transport: SyncTransport = {
+      push: () => Promise.reject(new Error('must not push')),
+      pull: () =>
+        Promise.resolve({ serverVersion: 0, lastMutationId: 0, records: [], hasMore: true }),
+    };
+    await expect(syncOnce(engine, transport)).rejects.toMatchObject({ code: 'stalled_pull' });
   });
 
   it('skips the push when nothing is pending', async () => {

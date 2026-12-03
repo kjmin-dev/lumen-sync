@@ -12,13 +12,13 @@
 
 ## 구성
 
-| 경로                       | 스택                                               | 역할                                                                              |
-| -------------------------- | -------------------------------------------------- | --------------------------------------------------------------------------------- |
-| `crates/lumen-sync-core`   | Rust 1.100, SQLite WAL                             | HLC 시계, `LS` 바이너리 프레임 코덱, 멱등성 워터마크 기반 `SqliteAuthorityEngine` |
-| `crates/lumen-sync-server` | Rust 1.100, Hyper, Tokio                           | 독립 실행형 동기화 데몬 (`lumen-sync-server`)                                     |
-| `packages/core`            | TypeScript 7.1 (`tsrs`)                            | `@lumen-sync/core` 낙관적 `SyncEngine`, 권위 리베이스 상태 머신, `PresenceRoom`   |
-| `packages/react`           | React 19, TypeScript 7.1                           | `@lumen-sync/react` 훅 (`SyncProvider`, `useQuery`, `useMutate`, `useSyncStatus`) |
-| `apps/console`             | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core` | 분할 화면 네트워크 파티션 · 리베이스 시뮬레이션 콘솔                              |
+| 경로                       | 스택                                               | 역할                                                                                            |
+| -------------------------- | -------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `crates/lumen-sync-core`   | Rust 1.100, SQLite WAL                             | HLC 시계, `LS` 바이너리 프레임 코덱, 멱등성 워터마크 기반 `SqliteAuthorityEngine`               |
+| `crates/lumen-sync-server` | Rust 1.100, Hyper, Tokio                           | 독립 실행형 동기화 데몬 (`lumen-sync-server`, HTTP `/v1/sync` · WebSocket `/v1/ws`)             |
+| `packages/core`            | TypeScript 7.1 (`tsrs`)                            | `@lumen-sync/core` 낙관적 `SyncEngine`, 리베이스 상태 머신, `PresenceRoom`, HTTP·WebSocket 전송 |
+| `packages/react`           | React 19, TypeScript 7.1                           | `@lumen-sync/react` 훅 (`SyncProvider`, `useQuery`, `useMutate`, `useSyncStatus`)               |
+| `apps/console`             | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core` | 분할 화면 네트워크 파티션 · 리베이스 시뮬레이션 콘솔                                            |
 
 ## 시작하기
 
@@ -33,6 +33,16 @@ mise run check
 ```sh
 cargo run -p lumen-sync-server -- --db :memory: --listen 127.0.0.1:4480
 pnpm dev:console
+```
+
+콘솔의 두 replica는 WebSocket(`/v1/ws`)으로 실시간 동기화되며, 행에 마우스를 올리면 다른 replica에 선택 상태(presence)가 표시됩니다.
+
+localhost 밖으로 노출할 때는 토큰과 허용할 브라우저 origin을 지정합니다(전체 제한·타임아웃 옵션은 `--help`):
+
+```sh
+LUMEN_SYNC_AUTH_TOKEN=change-me-to-a-long-random-token \
+  cargo run -p lumen-sync-server -- --db lumen-sync.db --listen 0.0.0.0:4480 \
+  --cors-origin https://app.example
 ```
 
 ## 라이선스

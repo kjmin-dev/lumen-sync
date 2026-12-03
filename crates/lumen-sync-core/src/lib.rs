@@ -37,6 +37,15 @@ pub enum SyncError {
     CorruptRow(String),
     #[error("unsupported authority schema version {found} (expected {expected})")]
     UnsupportedSchema { found: i64, expected: i64 },
+    #[error("push exceeds authority limits: {0}")]
+    LimitExceeded(String),
+    #[error(
+        "pull since version {since_version} is ahead of the authority (server_version {server_version}); the replica belongs to a different or reset authority"
+    )]
+    VersionAhead {
+        since_version: u64,
+        server_version: u64,
+    },
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("json error: {0}")]
@@ -54,6 +63,8 @@ impl SyncError {
             Self::MutationGap { .. } => "mutation_gap",
             Self::CorruptRow(_) => "corrupt_row",
             Self::UnsupportedSchema { .. } => "unsupported_schema",
+            Self::LimitExceeded(_) => "limit_exceeded",
+            Self::VersionAhead { .. } => "version_ahead",
             Self::Sqlite(_) => "storage",
             Self::Json(_) => "invalid_json",
         }
@@ -224,10 +235,14 @@ pub enum SyncFrame {
         since_version: u64,
         client_id: String,
     },
+    /// One page of authoritative rows. `server_version` is the version the replica has caught up
+    /// to after applying `records`; when `has_more` is set the replica must keep pulling from it
+    /// and must not retire pending mutations against `last_mutation_id` (see `docs/design.md` §6).
     PullDelta {
         server_version: u64,
         last_mutation_id: u64,
         records: Vec<DeltaRecord>,
+        has_more: bool,
     },
     Presence {
         state: PresenceState,
@@ -237,6 +252,12 @@ pub enum SyncFrame {
     },
     Pong {
         sent_at_ms: u64,
+    },
+    /// Rejection sent on streaming transports, where there is no HTTP status to carry it.
+    /// `code` matches [`SyncError::code`] and the HTTP binding's error codes.
+    Error {
+        code: String,
+        message: String,
     },
 }
 
@@ -250,6 +271,7 @@ impl SyncFrame {
             Self::Presence { .. } => 5,
             Self::Ping { .. } => 6,
             Self::Pong { .. } => 7,
+            Self::Error { .. } => 8,
         }
     }
 
@@ -373,11 +395,95 @@ impl RowState {
     }
 }
 
-fn validate_push(client_id: &str, mutations: &[MutationEnvelope]) -> Result<(), SyncError> {
+/// Upper bounds on what one push may carry. Checked before any storage work, so an oversized
+/// batch is rejected with [`SyncError::LimitExceeded`] without touching the database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PushLimits {
+    /// Mutations per push frame. Clients split larger queues into several pushes.
+    pub max_mutations: usize,
+    /// Fields in one upsert patch.
+    pub max_fields_per_patch: usize,
+    /// UTF-8 bytes in `client_id`, `table`, `row_id`, and each field name.
+    pub max_identifier_bytes: usize,
+    /// UTF-8 bytes in one string field value.
+    pub max_value_bytes: usize,
+}
+
+impl Default for PushLimits {
+    fn default() -> Self {
+        Self {
+            max_mutations: 1_000,
+            max_fields_per_patch: 256,
+            max_identifier_bytes: 256,
+            max_value_bytes: 64 * 1024,
+        }
+    }
+}
+
+fn validate_push(
+    client_id: &str,
+    mutations: &[MutationEnvelope],
+    limits: &PushLimits,
+) -> Result<(), SyncError> {
     if client_id.is_empty() {
         return Err(SyncError::InvalidPush(
             "client_id must not be empty".to_owned(),
         ));
+    }
+    if client_id.len() > limits.max_identifier_bytes {
+        return Err(SyncError::LimitExceeded(format!(
+            "client_id is longer than {} bytes",
+            limits.max_identifier_bytes
+        )));
+    }
+    if mutations.len() > limits.max_mutations {
+        return Err(SyncError::LimitExceeded(format!(
+            "{} mutations in one push (max {})",
+            mutations.len(),
+            limits.max_mutations
+        )));
+    }
+    for m in mutations {
+        let over = |what: &str| {
+            Err(SyncError::LimitExceeded(format!(
+                "mutation {}: {what}",
+                m.mutation_id
+            )))
+        };
+        if m.table.len() > limits.max_identifier_bytes
+            || m.row_id.len() > limits.max_identifier_bytes
+        {
+            return over(&format!(
+                "table and row_id must be at most {} bytes",
+                limits.max_identifier_bytes
+            ));
+        }
+        if let Some(Value::Object(fields)) = &m.patch {
+            if fields.len() > limits.max_fields_per_patch {
+                return over(&format!(
+                    "{} fields in one patch (max {})",
+                    fields.len(),
+                    limits.max_fields_per_patch
+                ));
+            }
+            for (name, value) in fields {
+                if name.len() > limits.max_identifier_bytes {
+                    return over(&format!(
+                        "field names must be at most {} bytes",
+                        limits.max_identifier_bytes
+                    ));
+                }
+                if value
+                    .as_str()
+                    .is_some_and(|v| v.len() > limits.max_value_bytes)
+                {
+                    return over(&format!(
+                        "field `{name}` is longer than {} bytes",
+                        limits.max_value_bytes
+                    ));
+                }
+            }
+        }
     }
     for m in mutations {
         let fail = |reason: &str| {
@@ -408,10 +514,35 @@ fn validate_push(client_id: &str, mutations: &[MutationEnvelope]) -> Result<(), 
     Ok(())
 }
 
+/// One consistent page of a pull, read in a single SQLite read transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullPage {
+    /// Version the replica has caught up to after applying `records`: the last record's version
+    /// when `has_more`, otherwise the authority's current version.
+    pub server_version: u64,
+    /// The client's idempotency watermark. Only meaningful when `has_more` is false: on a partial
+    /// page the rows produced by acknowledged mutations may still be on later pages.
+    pub last_mutation_id: u64,
+    pub records: Vec<DeltaRecord>,
+    pub has_more: bool,
+}
+
+impl From<PullPage> for SyncFrame {
+    fn from(page: PullPage) -> Self {
+        Self::PullDelta {
+            server_version: page.server_version,
+            last_mutation_id: page.last_mutation_id,
+            records: page.records,
+            has_more: page.has_more,
+        }
+    }
+}
+
 pub struct SqliteAuthorityEngine {
     conn: Connection,
     clock: Hlc,
     max_drift_ms: u64,
+    limits: PushLimits,
 }
 
 impl SqliteAuthorityEngine {
@@ -437,7 +568,26 @@ impl SqliteAuthorityEngine {
             conn,
             clock: Hlc::new(0, 0, node_id),
             max_drift_ms,
+            limits: PushLimits::default(),
         })
+    }
+
+    /// Replaces the default [`PushLimits`].
+    pub fn with_limits(mut self, limits: PushLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    pub const fn limits(&self) -> &PushLimits {
+        &self.limits
+    }
+
+    /// Folds the WAL back into the main database file. Called on graceful shutdown so the next
+    /// start does not replay a long WAL; a no-op for in-memory databases.
+    pub fn checkpoint(&self) -> Result<(), SyncError> {
+        self.conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        Ok(())
     }
 
     pub fn current_version(&self) -> Result<u64, SyncError> {
@@ -474,7 +624,7 @@ impl SqliteAuthorityEngine {
         mutations: &[MutationEnvelope],
         physical_now_ms: u64,
     ) -> Result<PushReceipt, SyncError> {
-        validate_push(client_id, mutations)?;
+        validate_push(client_id, mutations, &self.limits)?;
 
         let tx = self.conn.transaction()?;
         let initial_watermark = read_watermark(&tx, client_id)?;
@@ -543,48 +693,98 @@ impl SqliteAuthorityEngine {
         })
     }
 
+    /// Every row changed after `since_version`, unpaged. Prefer [`Self::pull`] for serving
+    /// replicas.
     pub fn pull_since(&self, since_version: u64) -> Result<Vec<DeltaRecord>, SyncError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT server_version, table_name, row_id, deleted, data_json, clocks_json
-             FROM sync_rows
-             WHERE server_version > ?1
-             ORDER BY server_version ASC",
-        )?;
-        let rows = stmt.query_map(params![since_version as i64], |r| {
-            Ok((
-                r.get::<_, i64>(0)? as u64,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)? != 0,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-            ))
-        })?;
+        read_records(&self.conn, since_version, None)
+    }
 
-        let mut out = Vec::new();
-        for row in rows {
-            let (server_version, table, row_id, deleted, data_json, clocks_json) = row?;
-            let clocks: RowClocks = parse_stored(&table, &row_id, &clocks_json)?;
-            let state = RowState {
-                data: Map::new(),
-                clocks,
-            };
-            let hlc = state
-                .row_hlc()
-                .cloned()
-                .ok_or_else(|| SyncError::CorruptRow(format!("{table}/{row_id} has no clock")))?;
-            let data = parse_stored(&table, &row_id, &data_json)?;
-            out.push(DeltaRecord {
-                server_version,
-                table,
-                row_id,
-                hlc,
-                deleted,
-                data,
+    /// Reads one page of at most `limit` rows changed after `since_version`, together with the
+    /// version and the client's watermark, inside one read transaction.
+    ///
+    /// Every row holds a distinct `server_version` (each changed row takes the next version and
+    /// overwrites its previous one), so cutting a page after any record never splits a version.
+    pub fn pull(
+        &self,
+        client_id: &str,
+        since_version: u64,
+        limit: usize,
+    ) -> Result<PullPage, SyncError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let current = read_version(&tx)?;
+        if since_version > current {
+            return Err(SyncError::VersionAhead {
+                since_version,
+                server_version: current,
             });
         }
-        Ok(out)
+        let last_mutation_id = read_watermark(&tx, client_id)?;
+        let limit = limit.max(1);
+        let mut records = read_records(&tx, since_version, Some(limit + 1))?;
+        let has_more = records.len() > limit;
+        records.truncate(limit);
+        let server_version = match records.last() {
+            Some(last) if has_more => last.server_version,
+            _ => current,
+        };
+        tx.finish()?;
+        Ok(PullPage {
+            server_version,
+            last_mutation_id,
+            records,
+            has_more,
+        })
     }
+}
+
+fn read_records(
+    conn: &Connection,
+    since_version: u64,
+    limit: Option<usize>,
+) -> Result<Vec<DeltaRecord>, SyncError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT server_version, table_name, row_id, deleted, data_json, clocks_json
+         FROM sync_rows
+         WHERE server_version > ?1
+         ORDER BY server_version ASC
+         LIMIT ?2",
+    )?;
+    // SQLite treats a negative LIMIT as "no limit".
+    let limit = limit.map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX));
+    let rows = stmt.query_map(params![since_version as i64, limit], |r| {
+        Ok((
+            r.get::<_, i64>(0)? as u64,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, i64>(3)? != 0,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
+        ))
+    })?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        let (server_version, table, row_id, deleted, data_json, clocks_json) = row?;
+        let clocks: RowClocks = parse_stored(&table, &row_id, &clocks_json)?;
+        let state = RowState {
+            data: Map::new(),
+            clocks,
+        };
+        let hlc = state
+            .row_hlc()
+            .cloned()
+            .ok_or_else(|| SyncError::CorruptRow(format!("{table}/{row_id} has no clock")))?;
+        let data = parse_stored(&table, &row_id, &data_json)?;
+        out.push(DeltaRecord {
+            server_version,
+            table,
+            row_id,
+            hlc,
+            deleted,
+            data,
+        });
+    }
+    Ok(out)
 }
 
 fn init_schema(conn: &mut Connection) -> Result<(), SyncError> {
@@ -857,11 +1057,12 @@ mod tests {
             server_version: 3,
             last_mutation_id: 2,
             records: vec![],
+            has_more: false,
         })
         .expect("json");
         assert_eq!(
             pull,
-            json!({"kind": "pullDelta", "serverVersion": 3, "lastMutationId": 2, "records": []})
+            json!({"kind": "pullDelta", "serverVersion": 3, "lastMutationId": 2, "records": [], "hasMore": false})
         );
     }
 
@@ -1192,6 +1393,157 @@ mod tests {
             ),
             Err(SyncError::CorruptRow(_))
         ));
+    }
+
+    #[test]
+    fn push_limits_reject_oversized_batches_before_touching_storage() {
+        let limits = PushLimits {
+            max_mutations: 3,
+            max_fields_per_patch: 2,
+            max_identifier_bytes: 8,
+            max_value_bytes: 4,
+        };
+        let mut engine = engine().with_limits(limits);
+        let ok = |id: u64, patch: Value| mutation("c1", id, "r1", Hlc::new(NOW, 0, 2), Some(patch));
+        let cases = [
+            (
+                "c1",
+                (1..=4)
+                    .map(|id| ok(id, json!({"a": 1})))
+                    .collect::<Vec<_>>(),
+            ),
+            ("c1", vec![ok(1, json!({"a": 1, "b": 2, "c": 3}))]),
+            ("c1", vec![ok(1, json!({"field-name-too-long": 1}))]),
+            ("c1", vec![ok(1, json!({"a": "12345"}))]),
+            (
+                "c1",
+                vec![mutation(
+                    "c1",
+                    1,
+                    "row-id-too-long",
+                    Hlc::new(NOW, 0, 2),
+                    None,
+                )],
+            ),
+            ("client-id-too-long", vec![]),
+        ];
+        for (client, batch) in cases {
+            let err = engine.apply_push(client, &batch, NOW).expect_err("limit");
+            assert_eq!(err.code(), "limit_exceeded", "{err}");
+        }
+        assert_eq!(engine.current_version().expect("version"), 0);
+        assert_eq!(engine.client_watermark("c1").expect("mark"), 0);
+
+        // Exactly at every limit is accepted; multi-byte strings count bytes, not characters.
+        let at_limit = vec![
+            ok(1, json!({"a": "1234", "b": null})),
+            ok(2, json!({"name1234": true})),
+            ok(3, json!({"a": "\u{e9}\u{e9}"})),
+        ];
+        let receipt = engine.apply_push("c1", &at_limit, NOW).expect("at limit");
+        assert_eq!(receipt.applied_count, 3);
+        let over_bytes = vec![ok(4, json!({"a": "\u{e9}\u{e9}\u{e9}"}))];
+        assert_eq!(
+            engine
+                .apply_push("c1", &over_bytes, NOW)
+                .expect_err("bytes")
+                .code(),
+            "limit_exceeded"
+        );
+    }
+
+    #[test]
+    fn paged_pull_walks_every_row_once_and_holds_the_watermark_to_the_last_page() {
+        let mut engine = engine();
+        let batch: Vec<_> = (1..=7)
+            .map(|id| {
+                mutation(
+                    "c1",
+                    id,
+                    &format!("r{id}"),
+                    Hlc::new(NOW, id as u16, 2),
+                    Some(json!({"n": id})),
+                )
+            })
+            .collect();
+        engine.apply_push("c1", &batch, NOW).expect("push");
+        // Rewriting r2 moves it to the newest version, leaving version 2 unused.
+        engine
+            .apply_push(
+                "c1",
+                &[mutation(
+                    "c1",
+                    8,
+                    "r2",
+                    Hlc::new(NOW, 9, 2),
+                    Some(json!({"n": 20})),
+                )],
+                NOW,
+            )
+            .expect("rewrite");
+        assert_eq!(engine.current_version().expect("version"), 8);
+
+        let mut since = 0;
+        let mut seen = Vec::new();
+        let mut pages = Vec::new();
+        loop {
+            let page = engine.pull("c1", since, 3).expect("page");
+            assert!(page.records.len() <= 3);
+            assert!(page.server_version > since || !page.has_more);
+            seen.extend(page.records.iter().map(|r| r.row_id.clone()));
+            pages.push((page.server_version, page.has_more, page.last_mutation_id));
+            since = page.server_version;
+            if !page.has_more {
+                break;
+            }
+        }
+        assert_eq!(seen, ["r1", "r3", "r4", "r5", "r6", "r7", "r2"]);
+        assert_eq!(pages, [(4, true, 8), (7, true, 8), (8, false, 8)]);
+        assert_eq!(pages.last().map(|p| p.0), Some(8));
+
+        let caught_up = engine.pull("c1", 8, 3).expect("caught up");
+        assert_eq!(
+            caught_up,
+            PullPage {
+                server_version: 8,
+                last_mutation_id: 8,
+                records: vec![],
+                has_more: false,
+            }
+        );
+        let exact = engine.pull("c1", 5, 3).expect("exact fit");
+        assert_eq!(exact.records.len(), 3);
+        assert!(!exact.has_more, "a page that ends at the head is complete");
+
+        let ahead = engine.pull("c1", 9, 3).expect_err("ahead");
+        assert_eq!(ahead.code(), "version_ahead");
+    }
+
+    #[test]
+    fn checkpoint_folds_the_wal_into_the_database_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("authority.db");
+        let mut engine = SqliteAuthorityEngine::open(&path, 1, 60_000).expect("open");
+        engine
+            .apply_push(
+                "c1",
+                &[mutation(
+                    "c1",
+                    1,
+                    "r1",
+                    Hlc::new(NOW, 0, 2),
+                    Some(json!({"a": 1})),
+                )],
+                NOW,
+            )
+            .expect("push");
+        let wal = dir.path().join("authority.db-wal");
+        assert!(std::fs::metadata(&wal).expect("wal").len() > 0);
+        engine.checkpoint().expect("checkpoint");
+        assert_eq!(std::fs::metadata(&wal).expect("wal").len(), 0);
+        drop(engine);
+        let reopened = SqliteAuthorityEngine::open(&path, 1, 60_000).expect("reopen");
+        assert_eq!(reopened.current_version().expect("version"), 1);
     }
 
     #[test]

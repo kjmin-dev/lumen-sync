@@ -1,0 +1,339 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  decodeFrame,
+  encodeFrame,
+  type PendingMutation,
+  SyncEngine,
+  type SyncFrame,
+  type WebSocketEvents,
+  type WebSocketLike,
+  WebSocketSyncClient,
+  type WebSocketSyncOptions,
+} from '../src/index.js';
+
+type Listeners = { [K in keyof WebSocketEvents]: ((event: WebSocketEvents[K]) => void)[] };
+
+/** In-memory stand-in for a browser WebSocket; the test plays the authority. */
+class FakeSocket implements WebSocketLike {
+  binaryType: BinaryType = 'blob';
+  readyState = 0;
+  private readonly listeners: Listeners = { open: [], error: [], message: [], close: [] };
+  readonly sent: SyncFrame[] = [];
+  closedWith: { readonly code: number | undefined; readonly reason: string | undefined } | null =
+    null;
+  readonly url: string;
+  readonly protocols: string[];
+
+  constructor(url: string, protocols: string[]) {
+    this.url = url;
+    this.protocols = protocols;
+  }
+
+  addEventListener<K extends keyof WebSocketEvents>(
+    type: K,
+    listener: (event: WebSocketEvents[K]) => void,
+  ): void {
+    this.listeners[type].push(listener);
+  }
+
+  dispatch<K extends keyof WebSocketEvents>(type: K, event: WebSocketEvents[K]): void {
+    for (const listener of this.listeners[type]) listener(event);
+  }
+
+  send(data: Uint8Array<ArrayBuffer>): void {
+    this.sent.push(decodeFrame(data));
+  }
+
+  close(code?: number, reason?: string): void {
+    this.readyState = 3;
+    this.closedWith = { code, reason };
+  }
+
+  open(): void {
+    this.readyState = 1;
+    this.dispatch('open', new Event('open'));
+  }
+
+  deliver(frame: SyncFrame): void {
+    this.dispatch('message', new MessageEvent('message', { data: encodeFrame(frame).buffer }));
+  }
+
+  drop(code = 1006, reason = ''): void {
+    this.readyState = 3;
+    this.dispatch('close', new CloseEvent('close', { code, reason }));
+  }
+
+  /** Frames sent since the last call. */
+  take(): SyncFrame[] {
+    return this.sent.splice(0);
+  }
+}
+
+let sockets: FakeSocket[] = [];
+let clock = 0;
+
+function harness(engine: SyncEngine, options: Partial<WebSocketSyncOptions> = {}) {
+  const client = new WebSocketSyncClient(engine, {
+    url: 'ws://authority.test/v1/ws',
+    createSocket: (url, protocols) => {
+      const socket = new FakeSocket(url, protocols);
+      sockets.push(socket);
+      return socket;
+    },
+    random: () => 0,
+    now: () => clock,
+    initialBackoffMs: 100,
+    maxBackoffMs: 1_000,
+    heartbeatMs: 1_000,
+    ...options,
+  });
+  return client;
+}
+
+function last(): FakeSocket {
+  const socket = sockets.at(-1);
+  if (!socket) throw new Error('no socket was created');
+  return socket;
+}
+
+function ids(frame: SyncFrame | undefined): number[] {
+  if (frame?.kind !== 'push') throw new Error(`expected push, got ${frame?.kind}`);
+  return frame.mutations.map((m: PendingMutation) => m.mutationId);
+}
+
+function page(
+  serverVersion: number,
+  lastMutationId: number,
+  hasMore = false,
+  rows: readonly string[] = [],
+): SyncFrame {
+  return {
+    kind: 'pullDelta',
+    serverVersion,
+    lastMutationId,
+    hasMore,
+    records: rows.map((rowId, i) => ({
+      serverVersion: serverVersion - rows.length + i + 1,
+      table: 't',
+      rowId,
+      hlc: { wallMs: 1, logical: i, nodeId: 9 },
+      deleted: false,
+      data: { rowId },
+    })),
+  };
+}
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  sockets = [];
+  clock = 1_000;
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+describe('WebSocketSyncClient', () => {
+  it('subscribes, streams writes, and resends every unretired mutation after a drop', () => {
+    const engine = new SyncEngine('c1', 7);
+    engine.mutate('t', 'a', { v: 1 });
+    engine.mutate('t', 'b', { v: 2 });
+    const client = harness(engine, { token: 'tok-0123456789abcdef' });
+    client.start();
+
+    const first = last();
+    expect(first.protocols).toEqual(['lumen-sync.v1', 'lumen-sync.bearer.tok-0123456789abcdef']);
+    expect(first.binaryType).toBe('arraybuffer');
+    expect(client.getSnapshot().connection).toBe('connecting');
+    first.open();
+    const opening = first.take();
+    expect(opening[0]).toEqual({ kind: 'pullRequest', clientId: 'c1', sinceVersion: 0 });
+    expect(ids(opening[1])).toEqual([1, 2]);
+
+    // New writes go out immediately, and only the new ones.
+    engine.mutate('t', 'c', { v: 3 });
+    expect(ids(first.take()[0])).toEqual([3]);
+
+    // Only a complete page retires; the ack alone does nothing.
+    first.deliver({
+      kind: 'pushAck',
+      receipt: { serverVersion: 3, lastMutationId: 3, appliedCount: 3, deduplicatedCount: 0 },
+    });
+    expect(engine.getStatus().pendingCount).toBe(3);
+    first.deliver(page(2, 2, false, ['a', 'b']));
+    expect(engine.pendingMutations().map((m) => m.mutationId)).toEqual([3]);
+
+    first.drop();
+    expect(client.getSnapshot()).toMatchObject({ connection: 'backoff', attempt: 1 });
+    expect(client.getSnapshot().lastError?.code).toBe('socket_closed');
+    vi.advanceTimersByTime(50);
+    const second = last();
+    expect(second).not.toBe(first);
+    second.open();
+    const resumed = second.take();
+    expect(resumed[0]).toEqual({ kind: 'pullRequest', clientId: 'c1', sinceVersion: 2 });
+    expect(ids(resumed[1])).toEqual([3]);
+
+    // A partial page never retires, even if it reports the watermark.
+    second.deliver(page(3, 3, true, ['c']));
+    expect(engine.getStatus().pendingCount).toBe(1);
+    second.deliver(page(3, 3, false));
+    expect(engine.getStatus().pendingCount).toBe(0);
+    expect(client.getSnapshot()).toMatchObject({ connection: 'open', attempt: 0, sessions: 2 });
+    client.stop();
+    expect(second.closedWith).toEqual({ code: 1000, reason: 'client stopped' });
+    expect(client.getSnapshot().connection).toBe('stopped');
+  });
+
+  it('backs off exponentially up to the ceiling and resets after a complete page', () => {
+    const engine = new SyncEngine('c1', 7);
+    const client = harness(engine);
+    client.start();
+    const delays: number[] = [];
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      last().drop();
+      const before = sockets.length;
+      let waited = 0;
+      while (sockets.length === before) {
+        vi.advanceTimersByTime(10);
+        waited += 10;
+      }
+      delays.push(waited);
+    }
+    // random() = 0 gives half of each ceiling: 100, 200, 400, 800, 1000 (capped), 1000.
+    expect(delays).toEqual([50, 100, 200, 400, 500, 500]);
+
+    last().open();
+    last().deliver(page(0, 0));
+    expect(client.getSnapshot().attempt).toBe(0);
+    client.stop();
+  });
+
+  it('closes while partitioned and reconnects as soon as the partition heals', () => {
+    const engine = new SyncEngine('c1', 7);
+    const client = harness(engine);
+    client.start();
+    last().open();
+    engine.setOnline(false);
+    expect(last().closedWith?.code).toBe(1000);
+    expect(client.getSnapshot().connection).toBe('offline');
+    engine.mutate('t', 'offline-write', { v: 1 });
+    vi.advanceTimersByTime(60_000);
+    expect(sockets).toHaveLength(1);
+
+    engine.setOnline(true);
+    expect(sockets).toHaveLength(2);
+    last().open();
+    expect(ids(last().take()[1])).toEqual([1]);
+    client.stop();
+  });
+
+  it('reconnects after recoverable error frames and gives up on version_ahead', () => {
+    const engine = new SyncEngine('c1', 7);
+    engine.mutate('t', 'a', { v: 1 });
+    const client = harness(engine);
+    client.start();
+    last().open();
+    last().deliver({ kind: 'error', code: 'mutation_gap', message: 'expected 1, received 3' });
+    expect(last().closedWith?.code).toBe(4000);
+    expect(client.getSnapshot()).toMatchObject({
+      connection: 'backoff',
+      lastError: { code: 'mutation_gap', message: 'expected 1, received 3' },
+    });
+
+    vi.advanceTimersByTime(100);
+    last().open();
+    last().deliver({ kind: 'error', code: 'version_ahead', message: 'authority was reset' });
+    expect(client.getSnapshot().connection).toBe('failed');
+    vi.advanceTimersByTime(60_000);
+    engine.mutate('t', 'b', { v: 2 });
+    expect(sockets).toHaveLength(2);
+    client.stop();
+  });
+
+  it('pings on a heartbeat, measures round trips, and drops half-open sockets', () => {
+    const engine = new SyncEngine('c1', 7);
+    const client = harness(engine, { heartbeatMs: 1_000, heartbeatTimeoutMs: 2_500 });
+    client.start();
+    last().open();
+    last().take();
+
+    clock += 1_000;
+    vi.advanceTimersByTime(1_000);
+    expect(last().take()).toEqual([{ kind: 'ping', sentAtMs: 2_000 }]);
+    clock += 12;
+    last().deliver({ kind: 'pong', sentAtMs: 2_000 });
+    expect(client.getSnapshot()).toMatchObject({ rttMs: 12, rttAtMs: 2_012 });
+
+    const halfOpen = last();
+    clock += 3_000;
+    vi.advanceTimersByTime(3_000);
+    expect(halfOpen.closedWith?.code).toBe(4000);
+    expect(client.getSnapshot().lastError?.code).toBe('heartbeat_timeout');
+    client.stop();
+  });
+
+  it('joins presence rooms, rejoins them after reconnecting, and tracks peers', () => {
+    const engine = new SyncEngine('c1', 7);
+    const client = harness(engine, { presenceTtlMs: 5_000 });
+    client.start();
+    expect(client.sendPresence({ room: 'r', cursorX: 1, cursorY: 2, selectionId: null })).toBe(
+      false,
+    );
+    last().open();
+    expect(last().take()).toContainEqual({
+      kind: 'presence',
+      state: { room: 'r', clientId: 'c1', cursorX: 1, cursorY: 2, selectionId: null },
+    });
+
+    const peers = vi.fn<() => void>();
+    client.subscribe(peers);
+    last().deliver({
+      kind: 'presence',
+      state: { room: 'r', clientId: 'c2', cursorX: 5, cursorY: 6, selectionId: 'row-1' },
+    });
+    expect(peers).toHaveBeenCalled();
+    expect(client.getSnapshot().presenceRevision).toBe(1);
+    expect(client.activePeers()).toMatchObject([
+      { clientId: 'c2', selectionId: 'row-1', updatedAtMs: clock },
+    ]);
+    expect(client.presence.activePeers(clock + 5_001)).toEqual([]);
+
+    last().drop();
+    vi.advanceTimersByTime(100);
+    last().open();
+    expect(last().take()).toContainEqual({
+      kind: 'presence',
+      state: { room: 'r', clientId: 'c1', cursorX: 1, cursorY: 2, selectionId: null },
+    });
+    client.stop();
+  });
+
+  it('splits long queues into pushes of at most maxPushBatch', () => {
+    const engine = new SyncEngine('c1', 7);
+    for (let i = 0; i < 7; i += 1) engine.mutate('t', `r${i}`, { i });
+    const client = harness(engine, { maxPushBatch: 3 });
+    client.start();
+    last().open();
+    const pushes = last()
+      .take()
+      .filter((f) => f.kind === 'push')
+      .map(ids);
+    expect(pushes).toEqual([[1, 2, 3], [4, 5, 6], [7]]);
+    client.stop();
+  });
+
+  it('treats undecodable or server-only frames as a broken session', () => {
+    const engine = new SyncEngine('c1', 7);
+    const client = harness(engine);
+    client.start();
+    last().open();
+    last().dispatch('message', new MessageEvent('message', { data: 'text' }));
+    expect(client.getSnapshot().lastError?.code).toBe('invalid_frame');
+    vi.advanceTimersByTime(100);
+    last().open();
+    last().deliver({ kind: 'ping', sentAtMs: 1 });
+    expect(client.getSnapshot().lastError?.code).toBe('unexpected_frame');
+    client.stop();
+  });
+});

@@ -9,6 +9,9 @@ export default defineConfig({
     include: ['packages/*/e2e/**/*.e2e.ts'],
     globalSetup: ['packages/core/e2e/authority.setup.ts'],
     testTimeout: 30_000,
+    // Suites share one authority; running them one at a time keeps version assertions and the
+    // latency gate free of cross-suite load.
+    fileParallelism: false,
     hookTimeout: 60_000,
   },
 });

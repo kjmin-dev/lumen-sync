@@ -1,4 +1,12 @@
-import type { PendingMutation, Row, RowFields, SyncEngine, SyncStatus } from '@lumen-sync/core';
+import type {
+  PendingMutation,
+  Row,
+  RowFields,
+  SyncEngine,
+  SyncStatus,
+  WebSocketSyncClient,
+  WebSocketSyncSnapshot,
+} from '@lumen-sync/core';
 import {
   createContext,
   type ReactNode,
@@ -52,4 +60,13 @@ export function useMutate(): (
     (table: string, rowId: string, patch: RowFields | null) => engine.mutate(table, rowId, patch),
     [engine],
   );
+}
+
+/**
+ * Connection state of a `WebSocketSyncClient` (state, attempts, last error, round trip). The
+ * snapshot also changes on every peer presence frame (`presenceRevision`), so callers can read
+ * `client.presence.activePeers(now)` during render.
+ */
+export function useConnection(client: WebSocketSyncClient): WebSocketSyncSnapshot {
+  return useSyncExternalStore(client.subscribe, client.getSnapshot, client.getSnapshot);
 }

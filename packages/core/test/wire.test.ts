@@ -53,6 +53,7 @@ const FIXTURES: Readonly<Record<string, SyncFrame>> = {
         data: { done: false, note: null, rank: 1.5, title: 'Wire parity' },
       },
     ],
+    hasMore: true,
   },
   presence: {
     kind: 'presence',
@@ -60,6 +61,7 @@ const FIXTURES: Readonly<Record<string, SyncFrame>> = {
   },
   ping: { kind: 'ping', sentAtMs: 1_764_590_000_123 },
   pong: { kind: 'pong', sentAtMs: 1_764_590_000_123 },
+  error: { kind: 'error', code: 'mutation_gap', message: 'expected mutation_id 3, received 5' },
 };
 
 function fixtureBytes(name: string): Uint8Array {
@@ -110,16 +112,21 @@ describe('LS frame codec parity with lumen_sync_core::SyncFrame', () => {
       ['unsafe int', frameWith('{"kind":"ping","sentAtMs":9007199254740993}', 6)],
       ['negative', frameWith('{"kind":"ping","sentAtMs":-1}', 6)],
       [
+        'missing hasMore',
+        frameWith('{"kind":"pullDelta","serverVersion":1,"lastMutationId":0,"records":[]}', 4),
+      ],
+      ['error without code', frameWith('{"kind":"error","message":"x"}', 8)],
+      [
         'nested field',
         frameWith(
-          '{"kind":"pullDelta","serverVersion":1,"lastMutationId":0,"records":[{"serverVersion":1,"table":"t","rowId":"r","hlc":{"wallMs":1,"logical":0,"nodeId":1},"deleted":false,"data":{"x":{"y":1}}}]}',
+          '{"kind":"pullDelta","serverVersion":1,"lastMutationId":0,"records":[{"serverVersion":1,"table":"t","rowId":"r","hlc":{"wallMs":1,"logical":0,"nodeId":1},"deleted":false,"data":{"x":{"y":1}}}],"hasMore":false}',
           4,
         ),
       ],
       [
         'logical overflow',
         frameWith(
-          '{"kind":"pullDelta","serverVersion":1,"lastMutationId":0,"records":[{"serverVersion":1,"table":"t","rowId":"r","hlc":{"wallMs":1,"logical":65536,"nodeId":1},"deleted":false,"data":{}}]}',
+          '{"kind":"pullDelta","serverVersion":1,"lastMutationId":0,"records":[{"serverVersion":1,"table":"t","rowId":"r","hlc":{"wallMs":1,"logical":65536,"nodeId":1},"deleted":false,"data":{}}],"hasMore":false}',
           4,
         ),
       ],

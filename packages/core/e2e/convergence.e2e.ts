@@ -115,10 +115,12 @@ describe('TypeScript replicas against lumen-sync-server', () => {
     const a = replica('partial');
     const tasks = table('tasks');
     const m1 = a.mutate(tasks, 't1', { title: 'Draft', done: false });
-    await transport.push(a.clientId, [m1]);
+    const receipt = await transport.push(a.clientId, [m1]);
     a.mutate(tasks, 't1', { done: true });
 
-    const bundle = await transport.pull(a.clientId, 0);
+    // One complete page holding just the row m1 produced (earlier suites filled other pages).
+    const bundle = await transport.pull(a.clientId, receipt.serverVersion - 1);
+    expect(bundle.hasMore).toBe(false);
     expect(bundle.lastMutationId).toBe(1);
     a.rebase(bundle);
     expect(a.getStatus().pendingCount).toBe(1);

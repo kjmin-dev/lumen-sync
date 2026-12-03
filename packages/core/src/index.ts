@@ -24,12 +24,25 @@ export {
   type SyncFrameKind,
 } from './wire.js';
 export {
+  DEFAULT_PUSH_BATCH,
   type EdgeSyncCoordinator,
   type FetchLike,
   HttpSyncTransport,
   type HttpSyncTransportOptions,
   SyncHttpError,
+  type SyncOnceOptions,
   type SyncRoundResult,
   syncOnce,
   type SyncTransport,
 } from './transport.js';
+export {
+  type ConnectionState,
+  type WebSocketEvents,
+  type WebSocketFactory,
+  type WebSocketLike,
+  WebSocketSyncClient,
+  type WebSocketSyncOptions,
+  type WebSocketSyncSnapshot,
+  WS_BEARER_PREFIX,
+  WS_PROTOCOL,
+} from './websocket.js';

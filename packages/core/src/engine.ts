@@ -28,9 +28,16 @@ export interface AuthoritativeDelta {
 }
 
 export interface PullBundle {
+  /** Version the replica has caught up to once `records` are applied. */
   readonly serverVersion: number;
+  /** The authority's watermark for this client; ignored while `hasMore` is set. */
   readonly lastMutationId: number;
   readonly records: readonly AuthoritativeDelta[];
+  /**
+   * A partial page: more records follow from `serverVersion`. Rows produced by acknowledged
+   * mutations may sit on later pages, so a partial page never retires pending mutations.
+   */
+  readonly hasMore?: boolean;
 }
 
 export interface SyncStatus {
@@ -163,7 +170,7 @@ export class SyncEngine {
    * records newer than the local `serverVersion` are applied to the base in ascending
    * `serverVersion` order, mutations up to `lastMutationId` are retired, and the remaining
    * pending mutations are replayed before subscribers are notified. Bundles that arrive out of
-   * order never move the base backwards.
+   * order never move the base backwards, and a partial page (`hasMore`) retires nothing.
    */
   rebase(bundle: PullBundle, receivedAtMs = Date.now()): void {
     const fresh: AuthoritativeDelta[] = [];
@@ -191,7 +198,9 @@ export class SyncEngine {
       this.clock.observeAuthoritative(rec.hlc, receivedAtMs);
     }
 
-    this.ackedMutationId = Math.max(this.ackedMutationId, bundle.lastMutationId);
+    if (bundle.hasMore !== true) {
+      this.ackedMutationId = Math.max(this.ackedMutationId, bundle.lastMutationId);
+    }
     const oldestAcked = this.pending.find((m) => m.mutationId <= this.ackedMutationId);
     if (oldestAcked) {
       this.lastRebaseLagMs = Math.max(0, receivedAtMs - oldestAcked.hlc.wallMs);

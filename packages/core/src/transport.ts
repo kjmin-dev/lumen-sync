@@ -90,6 +90,7 @@ export class HttpSyncTransport implements SyncTransport {
       serverVersion: reply.serverVersion,
       lastMutationId: reply.lastMutationId,
       records: reply.records,
+      hasMore: reply.hasMore,
     };
   }
 
@@ -109,26 +110,80 @@ function unexpected(expected: string, frame: SyncFrame): SyncHttpError {
   return new SyncHttpError(200, 'unexpected_frame', `expected ${expected}, got ${frame.kind}`);
 }
 
+/**
+ * Mutations per push frame. The authority rejects pushes above its `--max-push-mutations`
+ * (default 1,000) with `limit_exceeded`, so long offline queues are sent in several pushes.
+ */
+export const DEFAULT_PUSH_BATCH = 500;
+
 export interface SyncRoundResult {
-  /** `null` when there was nothing to push. */
+  /** Summed over every push of the round; `null` when there was nothing to push. */
   readonly receipt: PushReceipt | null;
+  /** The last (complete) pull page. */
   readonly bundle: PullBundle;
+  /** Pull pages applied in this round. */
+  readonly pages: number;
+}
+
+export interface SyncOnceOptions {
+  readonly maxPushBatch?: number;
+}
+
+/** Splits `items` into consecutive chunks of at most `size`. */
+export function chunk<T>(items: readonly T[], size: number): T[][] {
+  if (!Number.isSafeInteger(size) || size < 1) throw new RangeError('chunk size must be >= 1');
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
+  return out;
+}
+
+async function pushInBatches(
+  transport: SyncTransport,
+  clientId: string,
+  batches: readonly (readonly PendingMutation[])[],
+  total: PushReceipt | null,
+): Promise<PushReceipt | null> {
+  const [batch, ...rest] = batches;
+  if (!batch) return total;
+  const receipt = await transport.push(clientId, batch);
+  return pushInBatches(transport, clientId, rest, {
+    ...receipt,
+    appliedCount: (total?.appliedCount ?? 0) + receipt.appliedCount,
+    deduplicatedCount: (total?.deduplicatedCount ?? 0) + receipt.deduplicatedCount,
+  });
+}
+
+async function pullAllPages(
+  engine: SyncEngine,
+  transport: SyncTransport,
+  now: () => number,
+  pages: number,
+): Promise<{ readonly bundle: PullBundle; readonly pages: number }> {
+  const since = engine.getStatus().serverVersion;
+  const bundle = await transport.pull(engine.clientId, since);
+  engine.rebase(bundle, now());
+  if (bundle.hasMore !== true) return { bundle, pages: pages + 1 };
+  if (bundle.serverVersion <= since) {
+    throw new SyncHttpError(200, 'stalled_pull', `partial page did not advance past ${since}`);
+  }
+  return pullAllPages(engine, transport, now, pages + 1);
 }
 
 /**
- * One push + pull round: pushes every pending mutation (retries are safe, the authority
- * deduplicates them), then pulls everything since the engine's `serverVersion` and rebases.
- * Pending mutations are only retired by the pull, never by the push acknowledgement, so the
- * projection never flickers back to stale base state.
+ * One push + pull round: pushes every pending mutation in batches of `maxPushBatch` (retries
+ * are safe, the authority deduplicates them), then pulls every page since the engine's
+ * `serverVersion` and rebases each one. Pending mutations are only retired by the last page,
+ * never by a push acknowledgement or a partial page, so the projection never flickers back to
+ * stale base state.
  */
 export async function syncOnce(
   engine: SyncEngine,
   transport: SyncTransport,
   now: () => number = Date.now,
+  options: SyncOnceOptions = {},
 ): Promise<SyncRoundResult> {
-  const pending = engine.pendingMutations();
-  const receipt = pending.length > 0 ? await transport.push(engine.clientId, pending) : null;
-  const bundle = await transport.pull(engine.clientId, engine.getStatus().serverVersion);
-  engine.rebase(bundle, now());
-  return { receipt, bundle };
+  const batches = chunk(engine.pendingMutations(), options.maxPushBatch ?? DEFAULT_PUSH_BATCH);
+  const receipt = await pushInBatches(transport, engine.clientId, batches, null);
+  const { bundle, pages } = await pullAllPages(engine, transport, now, 0);
+  return { receipt, bundle, pages };
 }

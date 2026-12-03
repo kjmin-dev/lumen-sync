@@ -1,0 +1,406 @@
+import type { SyncEngine } from './engine.js';
+import { type PeerPresence, PresenceRoom } from './presence.js';
+import { chunk, DEFAULT_PUSH_BATCH } from './transport.js';
+import { decodeFrame, encodeFrame, type PresenceState, type SyncFrame } from './wire.js';
+
+/** Subprotocol the authority expects; it echoes it back on upgrade. */
+export const WS_PROTOCOL = 'lumen-sync.v1';
+/** Subprotocol prefix that carries the bearer token, since browsers cannot set headers here. */
+export const WS_BEARER_PREFIX = 'lumen-sync.bearer.';
+
+const OPEN = 1;
+
+/** Events the client listens to, typed as in the DOM's `WebSocketEventMap`. */
+export interface WebSocketEvents {
+  readonly open: Event;
+  readonly error: Event;
+  readonly message: MessageEvent;
+  readonly close: CloseEvent;
+}
+
+/** The part of the WHATWG `WebSocket` the client uses (browsers, Node 22+, Deno, Bun). */
+export interface WebSocketLike {
+  binaryType: BinaryType;
+  readonly readyState: number;
+  addEventListener<K extends keyof WebSocketEvents>(
+    type: K,
+    listener: (event: WebSocketEvents[K]) => void,
+  ): void;
+  send(data: Uint8Array<ArrayBuffer>): void;
+  close(code?: number, reason?: string): void;
+}
+
+export type WebSocketFactory = (url: string, protocols: string[]) => WebSocketLike;
+
+/**
+ * - `connecting`: handshake in progress.
+ * - `open`: subscribed; deltas and presence stream in, pending writes stream out.
+ * - `backoff`: waiting to reconnect after a drop.
+ * - `offline`: the engine is partitioned (`setOnline(false)`); no socket is held.
+ * - `failed`: the authority cannot serve this replica (`version_ahead`); call `stop()` and
+ *   recreate the replica.
+ * - `stopped`: `stop()` was called or `start()` was never called.
+ */
+export type ConnectionState = 'connecting' | 'open' | 'backoff' | 'offline' | 'failed' | 'stopped';
+
+export interface WebSocketSyncSnapshot {
+  readonly connection: ConnectionState;
+  /** Consecutive failed attempts; reset by the first complete page of a session. */
+  readonly attempt: number;
+  /** Sessions opened so far. */
+  readonly sessions: number;
+  readonly lastError: { readonly code: string; readonly message: string } | null;
+  /** Round trip of the last `ping`/`pong`. */
+  readonly rttMs: number | null;
+  /** When the last `pong` arrived, so every sample is observable even if `rttMs` repeats. */
+  readonly rttAtMs: number | null;
+  /** Bumped on every peer presence frame, so snapshot subscribers re-read `presence`. */
+  readonly presenceRevision: number;
+}
+
+export interface WebSocketSyncOptions {
+  /** `ws(s)://host[:port]/v1/ws`. */
+  readonly url: string;
+  /** Bearer token for an authority started with `--auth-token`. */
+  readonly token?: string;
+  /** Defaults to `new globalThis.WebSocket(url, protocols)`. */
+  readonly createSocket?: WebSocketFactory;
+  /** First reconnect delay; doubles per failed attempt up to `maxBackoffMs`. */
+  readonly initialBackoffMs?: number;
+  readonly maxBackoffMs?: number;
+  /** `ping` interval. The authority closes sessions idle for 60 s by default. */
+  readonly heartbeatMs?: number;
+  /** Drop and reconnect when nothing arrived for this long (half-open sockets). */
+  readonly heartbeatTimeoutMs?: number;
+  readonly maxPushBatch?: number;
+  readonly presenceTtlMs?: number;
+  /** Jitter source in `[0, 1)`. */
+  readonly random?: () => number;
+  readonly now?: () => number;
+}
+
+/** Codes after which reconnecting cannot help. */
+const FATAL_CODES: ReadonlySet<string> = new Set(['version_ahead']);
+
+function defaultSocket(url: string, protocols: string[]): WebSocketLike {
+  return new globalThis.WebSocket(url, protocols);
+}
+
+/**
+ * Keeps a `SyncEngine` subscribed to the authority over one multiplexed WebSocket
+ * (`GET /v1/ws`): local writes are pushed as soon as they are made, authoritative deltas are
+ * rebased as soon as any replica commits, and `presence` frames are shared with the other
+ * sessions in a room.
+ *
+ * Delivery is at-least-once with exactly-once effect: on every (re)connect the client
+ * resubscribes from the engine's `serverVersion` and resends every pending mutation; the
+ * authority deduplicates the ones it already committed. Pending mutations are retired only by
+ * complete `pullDelta` pages, never by `pushAck`, so a dropped socket can lose nothing.
+ */
+export class WebSocketSyncClient {
+  readonly presence: PresenceRoom;
+  private readonly engine: SyncEngine;
+  private readonly url: string;
+  private readonly protocols: string[];
+  private readonly createSocket: WebSocketFactory;
+  private readonly initialBackoffMs: number;
+  private readonly maxBackoffMs: number;
+  private readonly heartbeatMs: number;
+  private readonly heartbeatTimeoutMs: number;
+  private readonly maxPushBatch: number;
+  private readonly random: () => number;
+  private readonly now: () => number;
+
+  private started = false;
+  private socket: WebSocketLike | null = null;
+  /** Highest mutation id sent on the current socket. */
+  private sentThrough = 0;
+  private lastInboundMs = 0;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private unsubscribeEngine: (() => void) | null = null;
+  /** Latest presence per room, resent after reconnects and on every heartbeat. */
+  private readonly ownPresence = new Map<string, PresenceState>();
+  private snapshot: WebSocketSyncSnapshot = {
+    connection: 'stopped',
+    attempt: 0,
+    sessions: 0,
+    lastError: null,
+    rttMs: null,
+    rttAtMs: null,
+    presenceRevision: 0,
+  };
+  private readonly listeners = new Set<() => void>();
+
+  constructor(engine: SyncEngine, options: WebSocketSyncOptions) {
+    this.engine = engine;
+    this.url = options.url;
+    this.protocols = [WS_PROTOCOL];
+    if (options.token !== undefined) this.protocols.push(`${WS_BEARER_PREFIX}${options.token}`);
+    this.createSocket = options.createSocket ?? defaultSocket;
+    this.initialBackoffMs = options.initialBackoffMs ?? 250;
+    this.maxBackoffMs = options.maxBackoffMs ?? 10_000;
+    this.heartbeatMs = options.heartbeatMs ?? 10_000;
+    this.heartbeatTimeoutMs = options.heartbeatTimeoutMs ?? this.heartbeatMs * 2.5;
+    this.maxPushBatch = options.maxPushBatch ?? DEFAULT_PUSH_BATCH;
+    this.random = options.random ?? Math.random;
+    this.now = options.now ?? Date.now;
+    this.presence = new PresenceRoom(options.presenceTtlMs);
+  }
+
+  subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  };
+
+  getSnapshot = (): WebSocketSyncSnapshot => this.snapshot;
+
+  start(): void {
+    if (this.started) return;
+    this.started = true;
+    this.update({ connection: 'offline', lastError: null });
+    this.unsubscribeEngine = this.engine.subscribe(this.onEngineChange);
+    this.onEngineChange();
+  }
+
+  stop(): void {
+    if (!this.started) return;
+    this.started = false;
+    this.unsubscribeEngine?.();
+    this.unsubscribeEngine = null;
+    this.clearReconnect();
+    this.closeSocket(1000, 'client stopped');
+    this.update({ connection: 'stopped' });
+  }
+
+  /** Peers seen in any joined room within the presence TTL. */
+  activePeers(): readonly PeerPresence[] {
+    return this.presence.activePeers(this.now());
+  }
+
+  /** Drops the current socket as a network failure would; the client reconnects with backoff. */
+  reconnect(): void {
+    if (this.socket) this.dropSocket('reconnect requested');
+  }
+
+  /**
+   * Publishes this replica's cursor in `room` (joining it) and keeps it alive on every
+   * heartbeat. Returns `false` when not connected; the state is still sent once connected.
+   */
+  sendPresence(state: Omit<PresenceState, 'clientId'>): boolean {
+    const full: PresenceState = { ...state, clientId: this.engine.clientId };
+    this.ownPresence.set(state.room, full);
+    return this.send({ kind: 'presence', state: full });
+  }
+
+  private readonly onEngineChange = (): void => {
+    if (!this.started || this.snapshot.connection === 'failed') return;
+    if (!this.engine.getStatus().online) {
+      this.clearReconnect();
+      this.closeSocket(1000, 'partitioned');
+      if (this.snapshot.connection !== 'offline') this.update({ connection: 'offline' });
+      return;
+    }
+    if (!this.socket && !this.reconnectTimer) {
+      this.connect();
+      return;
+    }
+    this.flushPending();
+  };
+
+  private connect(): void {
+    this.update({ connection: 'connecting' });
+    let ws: WebSocketLike;
+    try {
+      ws = this.createSocket(this.url, this.protocols);
+    } catch (error: unknown) {
+      this.recordError('connect_failed', error instanceof Error ? error.message : String(error));
+      this.scheduleReconnect();
+      return;
+    }
+    ws.binaryType = 'arraybuffer';
+    this.socket = ws;
+    this.sentThrough = 0;
+    // Events from a socket this client already replaced are ignored by identity.
+    ws.addEventListener('open', () => {
+      if (this.socket !== ws) return;
+      this.lastInboundMs = this.now();
+      this.update({ connection: 'open', sessions: this.snapshot.sessions + 1 });
+      this.send({
+        kind: 'pullRequest',
+        clientId: this.engine.clientId,
+        sinceVersion: this.engine.getStatus().serverVersion,
+      });
+      for (const state of this.ownPresence.values()) this.send({ kind: 'presence', state });
+      this.flushPending();
+      this.startHeartbeat();
+    });
+    ws.addEventListener('message', (event) => {
+      if (this.socket === ws) this.onMessage(event.data);
+    });
+    // An `error` event is always followed by `close`, which handles the failure.
+    ws.addEventListener('close', (event) => {
+      if (this.socket !== ws) return;
+      this.socket = null;
+      this.stopHeartbeat();
+      if (event.code !== 1000 && event.code !== 1005) {
+        this.recordError('socket_closed', `closed with ${event.code} ${event.reason}`.trim());
+      }
+      this.scheduleReconnect();
+    });
+  }
+
+  private onMessage(data: unknown): void {
+    this.lastInboundMs = this.now();
+    if (!(data instanceof ArrayBuffer)) {
+      this.recordError('invalid_frame', 'expected a binary frame');
+      this.dropSocket('invalid frame');
+      return;
+    }
+    let frame: SyncFrame;
+    try {
+      frame = decodeFrame(new Uint8Array(data));
+    } catch (error: unknown) {
+      this.recordError('invalid_frame', error instanceof Error ? error.message : String(error));
+      this.dropSocket('invalid frame');
+      return;
+    }
+    switch (frame.kind) {
+      case 'pullDelta': {
+        this.engine.rebase(
+          {
+            serverVersion: frame.serverVersion,
+            lastMutationId: frame.lastMutationId,
+            records: frame.records,
+            hasMore: frame.hasMore,
+          },
+          this.now(),
+        );
+        if (!frame.hasMore && this.snapshot.attempt !== 0) this.update({ attempt: 0 });
+        return;
+      }
+      case 'presence':
+        this.presence.upsert({ ...frame.state, updatedAtMs: this.now() });
+        this.update({ presenceRevision: this.snapshot.presenceRevision + 1 });
+        return;
+      case 'pong':
+        this.update({ rttMs: Math.max(0, this.now() - frame.sentAtMs), rttAtMs: this.now() });
+        return;
+      case 'pushAck':
+        return;
+      case 'error':
+        this.recordError(frame.code, frame.message);
+        if (FATAL_CODES.has(frame.code)) {
+          this.fail();
+        } else {
+          // Pushes already in flight after a rejected one would only hit `mutation_gap`; a new
+          // session resends every pending mutation from the acknowledged watermark.
+          this.dropSocket(frame.code);
+        }
+        return;
+      default:
+        this.recordError('unexpected_frame', `authority sent ${frame.kind}`);
+        this.dropSocket('unexpected frame');
+    }
+  }
+
+  private flushPending(): void {
+    if (this.socket?.readyState !== OPEN) return;
+    const unsent = this.engine.pendingMutations().filter((m) => m.mutationId > this.sentThrough);
+    for (const mutations of chunk(unsent, this.maxPushBatch)) {
+      if (!this.send({ kind: 'push', clientId: this.engine.clientId, mutations })) return;
+      this.sentThrough = mutations.at(-1)?.mutationId ?? this.sentThrough;
+    }
+  }
+
+  private send(frame: SyncFrame): boolean {
+    const ws = this.socket;
+    if (ws?.readyState !== OPEN) return false;
+    try {
+      ws.send(encodeFrame(frame));
+      return true;
+    } catch {
+      this.dropSocket('send failed');
+      return false;
+    }
+  }
+
+  private startHeartbeat(): void {
+    this.stopHeartbeat();
+    this.heartbeatTimer = setInterval(() => {
+      if (this.now() - this.lastInboundMs > this.heartbeatTimeoutMs) {
+        this.recordError('heartbeat_timeout', `nothing received for ${this.heartbeatTimeoutMs} ms`);
+        this.dropSocket('heartbeat timeout');
+        return;
+      }
+      this.send({ kind: 'ping', sentAtMs: this.now() });
+      for (const state of this.ownPresence.values()) this.send({ kind: 'presence', state });
+    }, this.heartbeatMs);
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer !== null) clearInterval(this.heartbeatTimer);
+    this.heartbeatTimer = null;
+  }
+
+  /** Closes the socket as failed and schedules a reconnect. */
+  private dropSocket(reason: string): void {
+    this.closeSocket(4000, reason);
+    this.scheduleReconnect();
+  }
+
+  private closeSocket(code: number, reason: string): void {
+    const ws = this.socket;
+    this.socket = null;
+    this.stopHeartbeat();
+    if (!ws) return;
+    try {
+      ws.close(code, reason);
+    } catch {
+      // Already closing.
+    }
+  }
+
+  private scheduleReconnect(): void {
+    if (!this.started || this.reconnectTimer || this.snapshot.connection === 'failed') return;
+    if (!this.engine.getStatus().online) {
+      this.update({ connection: 'offline' });
+      return;
+    }
+    const attempt = this.snapshot.attempt + 1;
+    const ceiling = Math.min(this.maxBackoffMs, this.initialBackoffMs * 2 ** (attempt - 1));
+    // "Equal jitter": half fixed, half random, so a fleet does not reconnect in lockstep.
+    const delay = ceiling / 2 + (this.random() * ceiling) / 2;
+    this.update({ connection: 'backoff', attempt });
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.started && this.engine.getStatus().online && !this.socket) this.connect();
+    }, delay);
+  }
+
+  private clearReconnect(): void {
+    if (this.reconnectTimer !== null) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+  }
+
+  private fail(): void {
+    this.clearReconnect();
+    this.closeSocket(1000, 'unrecoverable');
+    this.update({ connection: 'failed' });
+  }
+
+  private recordError(code: string, message: string): void {
+    this.update({ lastError: { code, message } });
+  }
+
+  private update(patch: Partial<WebSocketSyncSnapshot>): void {
+    this.snapshot = { ...this.snapshot, ...patch };
+    this.emit();
+  }
+
+  private emit(): void {
+    for (const listener of this.listeners) listener();
+  }
+}
