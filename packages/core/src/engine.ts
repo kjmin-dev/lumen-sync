@@ -38,7 +38,29 @@ export interface PullBundle {
    * mutations may sit on later pages, so a partial page never retires pending mutations.
    */
   readonly hasMore?: boolean;
+  /** Identity of the authority that served the page; a change starts a resync. */
+  readonly authorityId?: string;
+  /** Tombstones at or below this version may have been purged by the authority. */
+  readonly compactedThrough?: number;
 }
+
+/**
+ * Why the replica is rebuilding its base from version 0:
+ *
+ * - `compacted`: it fell behind the authority's tombstone horizon, so incremental pages could
+ *   miss deletes. Its mutation ids stay valid and pushes continue.
+ * - `authority`: it is talking to a different (or restored) authority. Its base and mutation ids
+ *   belong to the old one, so pushes stop until the rebuild completes and pending mutations are
+ *   renumbered after the new authority's watermark.
+ */
+export type ResyncReason = 'compacted' | 'authority';
+
+/**
+ * Result of `rebase`. On `resync` the bundle was discarded and the base must be rebuilt: pull
+ * again from `pullCursor()` (0) on a fresh request or session, because pages already in flight
+ * answer the old cursor.
+ */
+export type RebaseOutcome = 'applied' | 'resync';
 
 export interface SyncStatus {
   readonly clientId: string;
@@ -46,7 +68,59 @@ export interface SyncStatus {
   readonly serverVersion: number;
   readonly pendingCount: number;
   readonly lastRebaseLagMs: number;
+  /** Set while the base is being rebuilt from version 0. */
+  readonly resyncing: ResyncReason | null;
 }
+
+export interface RowKey {
+  readonly table: string;
+  readonly rowId: string;
+}
+
+export interface StoredRow extends RowKey {
+  readonly data: RowFields;
+}
+
+/** Scalar replica state that changes with every mutation or rebase. */
+export interface ReplicaMeta {
+  readonly authorityId: string | null;
+  readonly serverVersion: number;
+  readonly compactedThrough: number;
+  readonly ackedMutationId: number;
+  readonly nextMutationId: number;
+  /** Last clock the replica issued or observed; its `nodeId` is the replica's node id. */
+  readonly clock: HlcTimestamp;
+}
+
+/** Everything needed to recreate a replica: its identity, base rows, and pending mutations. */
+export interface ReplicaState extends ReplicaMeta {
+  readonly clientId: string;
+  readonly rows: readonly StoredRow[];
+  readonly pending: readonly PendingMutation[];
+}
+
+/**
+ * Durable state changes, in the order a store must apply them (see `ReplicaStore`):
+ *
+ * - `mutate`: append a pending mutation.
+ * - `rebase`: write and delete base rows, drop pending mutations up to `retiredThrough`.
+ * - `replace`: discard everything and store `state` (first save, resync, renumbering).
+ *
+ * Every change carries the new `meta`.
+ */
+export type ReplicaChange =
+  | { readonly kind: 'mutate'; readonly mutation: PendingMutation; readonly meta: ReplicaMeta }
+  | {
+      readonly kind: 'rebase';
+      readonly upserts: readonly StoredRow[];
+      readonly deletes: readonly RowKey[];
+      readonly retiredThrough: number;
+      readonly meta: ReplicaMeta;
+    }
+  | { readonly kind: 'replace'; readonly state: ReplicaState };
+
+/** Receives every change with an increasing sequence number; see `SyncEngine.persistTo`. */
+export type ChangeSink = (change: ReplicaChange, seq: number) => void;
 
 type TableMap = Map<string, Map<string, RowFields>>;
 
@@ -88,38 +162,115 @@ function buildSnapshot(
   return unchanged ? prev : Object.freeze(next);
 }
 
+interface Resync {
+  readonly reason: ResyncReason;
+  readonly staging: TableMap;
+  cursor: number;
+  authorityId: string | null;
+  horizon: number;
+}
+
+function setRow(target: TableMap, table: string, rowId: string, data: RowFields | null): void {
+  let rows = target.get(table);
+  if (!rows) {
+    rows = new Map();
+    target.set(table, rows);
+  }
+  if (data === null) rows.delete(rowId);
+  else rows.set(rowId, Object.freeze({ ...data }));
+}
+
+function freshRecords(bundle: PullBundle, since: number): AuthoritativeDelta[] {
+  const fresh: AuthoritativeDelta[] = [];
+  for (const rec of bundle.records) {
+    if (rec.serverVersion > bundle.serverVersion) {
+      throw new RangeError(
+        `Delta ${rec.table}/${rec.rowId} has serverVersion ${rec.serverVersion} beyond bundle serverVersion ${bundle.serverVersion}`,
+      );
+    }
+    if (rec.serverVersion > since) fresh.push(rec);
+  }
+  return fresh.toSorted((a, b) => a.serverVersion - b.serverVersion);
+}
+
+function checkRestorable(state: ReplicaState): void {
+  const fail = (reason: string) => {
+    throw new RangeError(`Cannot restore replica ${state.clientId}: ${reason}`);
+  };
+  if (state.clientId.length === 0) fail('clientId is empty');
+  let expected = state.ackedMutationId + 1;
+  for (const m of state.pending) {
+    if (m.mutationId !== expected) fail(`pending mutation ${m.mutationId}, expected ${expected}`);
+    if (m.clientId !== state.clientId) fail(`pending mutation ${m.mutationId} has another client`);
+    expected += 1;
+  }
+  if (state.pending.length > 0 && state.nextMutationId !== expected) {
+    fail(`nextMutationId ${state.nextMutationId}, expected ${expected}`);
+  }
+  if (state.nextMutationId <= state.ackedMutationId)
+    fail('nextMutationId is not after the watermark');
+}
+
 /**
  * Local-first client store maintaining separated authoritative base state and an ordered
  * optimistic mutation log. Rebase drops acknowledged mutations, applies server deltas to
  * the base, and replays remaining unacknowledged mutations deterministically.
  *
- * `clientId` must be unique per mutation log: mutation ids restart at 1 for every new engine, so
- * reusing a `clientId` the authority has already seen makes it discard the new mutations as
- * retries until durable client persistence lands (ROADMAP milestone 3).
+ * `clientId` must be unique per mutation log: the authority treats ids at or below its watermark
+ * for the client as retries. Persist the log (`PersistedReplica`) to keep a `clientId` across
+ * restarts; otherwise use a fresh one per engine.
  */
 export class SyncEngine {
   readonly clientId: string;
-  private readonly clock: HlcClock;
+  private clock: HlcClock;
   /** Authoritative state. Written only by `rebase`. */
-  private readonly baseTables: TableMap = new Map();
+  private baseTables: TableMap = new Map();
   /** `baseTables` with `pending` replayed in `mutationId` order. */
   private projectedTables: TableMap = new Map();
   private pending: PendingMutation[] = [];
   private nextMutationId = 1;
   private ackedMutationId = 0;
   private serverVersion = 0;
+  private authority: string | null = null;
+  private compactedThrough = 0;
+  private resync: Resync | null = null;
+  private epoch = 0;
   private online = true;
   private lastRebaseLagMs = 0;
   private statusSnapshot: SyncStatus;
   private readonly snapshots = new Map<string, readonly Row[]>();
   private readonly dirtyTables = new Set<string>();
   private readonly listeners = new Set<() => void>();
+  /** Persistence: where changes go, and the change that made each pending mutation durable. */
+  private sink: ChangeSink | null = null;
+  private changeSeq = 0;
+  private durableSeq = 0;
+  private readonly pendingSeq = new Map<number, number>();
 
   constructor(clientId: string, nodeId: number, maxDriftMs = 60_000) {
     if (clientId.length === 0) throw new TypeError('clientId must not be empty');
     this.clientId = clientId;
     this.clock = new HlcClock(nodeId, 0, maxDriftMs);
     this.statusSnapshot = this.computeStatus();
+  }
+
+  /** Recreates a replica from `exportState()` output (for example a `ReplicaStore`'s copy). */
+  static restore(state: ReplicaState, maxDriftMs = 60_000): SyncEngine {
+    checkRestorable(state);
+    const engine = new SyncEngine(state.clientId, state.clock.nodeId, maxDriftMs);
+    // The clock resumes where it stopped, so it never reissues a timestamp.
+    const { nodeId, wallMs, logical } = state.clock;
+    engine.clock = new HlcClock(nodeId, wallMs, maxDriftMs, logical);
+    for (const row of state.rows) setRow(engine.baseTables, row.table, row.rowId, row.data);
+    engine.pending = state.pending.map((m) => Object.freeze({ ...m }));
+    engine.nextMutationId = state.nextMutationId;
+    engine.ackedMutationId = state.ackedMutationId;
+    engine.serverVersion = state.serverVersion;
+    engine.authority = state.authorityId;
+    engine.compactedThrough = state.compactedThrough;
+    engine.recomputeProjection();
+    engine.statusSnapshot = engine.computeStatus();
+    return engine;
   }
 
   subscribe = (listener: () => void): (() => void) => {
@@ -135,6 +286,84 @@ export class SyncEngine {
     this.emit();
   }
 
+  /** Authority the committed base belongs to; `null` until the first complete pull. */
+  get authorityId(): string | null {
+    return this.authority;
+  }
+
+  /** Incremented whenever pending mutations are renumbered (after an `authority` resync). */
+  get mutationEpoch(): number {
+    return this.epoch;
+  }
+
+  /** Version the next pull must start from: 0 while resynchronizing. */
+  pullCursor(): number {
+    return this.resync?.cursor ?? this.serverVersion;
+  }
+
+  /**
+   * Starts rebuilding the base from version 0. Transports call it with `authority` when the
+   * authority answers `authority_mismatch` or `version_ahead`; `rebase` calls it itself when a
+   * page reveals a new authority or a compaction horizon the replica is behind. The committed
+   * base and projection stay visible until the last page of the rebuild arrives.
+   */
+  beginResync(reason: ResyncReason): void {
+    this.resync = {
+      reason: this.resync?.reason === 'authority' ? 'authority' : reason,
+      staging: new Map(),
+      cursor: 0,
+      authorityId: null,
+      horizon: 0,
+    };
+    this.emit();
+  }
+
+  /**
+   * Streams every durable change to `sink` from now on, and holds pushes of mutations until
+   * `markDurable` confirms them: a mutation the authority accepted but the replica lost would
+   * make the authority discard the next mutation with the same id as a retry. Mutations
+   * already pending count as durable. With `full`, the whole state is recorded first.
+   */
+  persistTo(sink: ChangeSink, options: { readonly full?: boolean } = {}): () => void {
+    this.sink = sink;
+    this.pendingSeq.clear();
+    this.durableSeq = this.changeSeq;
+    if (options.full === true) this.recordReplace();
+    return () => {
+      if (this.sink !== sink) return;
+      this.sink = null;
+      this.pendingSeq.clear();
+      this.durableSeq = this.changeSeq;
+      this.emit();
+    };
+  }
+
+  /** Records the whole state as one `replace` change (after a failed write, for example). */
+  persistFull(): void {
+    if (this.sink) this.recordReplace();
+  }
+
+  /** Sequence number of the newest recorded change. */
+  lastChangeSeq(): number {
+    return this.changeSeq;
+  }
+
+  /** Every change up to `seq` is durable; pending mutations it covers may now be pushed. */
+  markDurable(seq: number): void {
+    if (seq <= this.durableSeq) return;
+    this.durableSeq = Math.min(seq, this.changeSeq);
+    if (this.pending.length > 0) this.emit();
+  }
+
+  /** A copy of the durable state (the committed base, not a resync in progress). */
+  exportState(): ReplicaState {
+    const rows: StoredRow[] = [];
+    for (const [table, tableRows] of this.baseTables) {
+      for (const [rowId, data] of tableRows) rows.push({ table, rowId, data });
+    }
+    return { ...this.meta(), clientId: this.clientId, rows, pending: [...this.pending] };
+  }
+
   mutate(
     table: string,
     rowId: string,
@@ -145,18 +374,20 @@ export class SyncEngine {
       throw new TypeError('table and rowId must not be empty');
     }
     const hlc = this.clock.tick(nowMs);
-    const entry: PendingMutation = {
+    const entry: PendingMutation = Object.freeze({
       clientId: this.clientId,
       mutationId: this.nextMutationId,
       table,
       rowId,
       hlc,
       patch: patch === null ? null : Object.freeze({ ...patch }),
-    };
+    });
     this.nextMutationId += 1;
     this.pending.push(entry);
     applyRowPatch(this.projectedTables, table, rowId, entry.patch);
     this.dirtyTables.add(table);
+    const seq = this.record({ kind: 'mutate', mutation: entry, meta: this.meta() });
+    if (seq !== null) this.pendingSeq.set(entry.mutationId, seq);
     this.emit();
     return entry;
   }
@@ -166,49 +397,76 @@ export class SyncEngine {
   }
 
   /**
+   * Pending mutations that may be sent now: the durable prefix of the queue, or nothing while an
+   * `authority` resync is renumbering them.
+   */
+  pushableMutations(): readonly PendingMutation[] {
+    if (this.resync?.reason === 'authority') return [];
+    const out: PendingMutation[] = [];
+    for (const m of this.pending) {
+      if ((this.pendingSeq.get(m.mutationId) ?? 0) > this.durableSeq) break;
+      out.push(m);
+    }
+    return out;
+  }
+
+  /**
    * Applies an authoritative pull bundle in one synchronous pass:
    * records newer than the local `serverVersion` are applied to the base in ascending
    * `serverVersion` order, mutations up to `lastMutationId` are retired, and the remaining
    * pending mutations are replayed before subscribers are notified. Bundles that arrive out of
    * order never move the base backwards, and a partial page (`hasMore`) retires nothing.
+   *
+   * Returns `resync` instead, applying nothing, when the page comes from another authority or
+   * the replica is behind the authority's compaction horizon (see `ResyncReason`).
    */
-  rebase(bundle: PullBundle, receivedAtMs = Date.now()): void {
-    const fresh: AuthoritativeDelta[] = [];
-    for (const rec of bundle.records) {
-      if (rec.serverVersion > bundle.serverVersion) {
-        throw new RangeError(
-          `Delta ${rec.table}/${rec.rowId} has serverVersion ${rec.serverVersion} beyond bundle serverVersion ${bundle.serverVersion}`,
-        );
-      }
-      if (rec.serverVersion > this.serverVersion) fresh.push(rec);
+  rebase(bundle: PullBundle, receivedAtMs = Date.now()): RebaseOutcome {
+    if (this.resync) return this.rebaseResync(bundle, receivedAtMs);
+    const fresh = freshRecords(bundle, this.serverVersion);
+    const horizon = bundle.compactedThrough ?? 0;
+    if (
+      bundle.authorityId !== undefined &&
+      this.authority !== null &&
+      bundle.authorityId !== this.authority
+    ) {
+      this.beginResync('authority');
+      return 'resync';
     }
-    fresh.sort((a, b) => a.serverVersion - b.serverVersion);
+    // A page whose `since` is behind the horizon may lack purged deletes, unless the replica
+    // already saw that horizon (its whole base was read after the purge).
+    if (
+      this.serverVersion !== 0 &&
+      this.serverVersion < horizon &&
+      this.compactedThrough < horizon
+    ) {
+      this.beginResync('compacted');
+      return 'resync';
+    }
 
+    const upserts: StoredRow[] = [];
+    const deletes: RowKey[] = [];
     for (const rec of fresh) {
-      let rows = this.baseTables.get(rec.table);
-      if (!rows) {
-        rows = new Map();
-        this.baseTables.set(rec.table, rows);
-      }
-      if (rec.deleted) {
-        rows.delete(rec.rowId);
-      } else {
-        rows.set(rec.rowId, Object.freeze({ ...rec.data }));
+      setRow(this.baseTables, rec.table, rec.rowId, rec.deleted ? null : rec.data);
+      if (this.sink) {
+        if (rec.deleted) deletes.push({ table: rec.table, rowId: rec.rowId });
+        else upserts.push({ table: rec.table, rowId: rec.rowId, data: rec.data });
       }
       this.clock.observeAuthoritative(rec.hlc, receivedAtMs);
     }
-
-    if (bundle.hasMore !== true) {
-      this.ackedMutationId = Math.max(this.ackedMutationId, bundle.lastMutationId);
-    }
-    const oldestAcked = this.pending.find((m) => m.mutationId <= this.ackedMutationId);
-    if (oldestAcked) {
-      this.lastRebaseLagMs = Math.max(0, receivedAtMs - oldestAcked.hlc.wallMs);
-    }
-    this.pending = this.pending.filter((m) => m.mutationId > this.ackedMutationId);
+    if (bundle.authorityId !== undefined) this.authority = bundle.authorityId;
+    this.compactedThrough = Math.max(this.compactedThrough, horizon);
+    if (bundle.hasMore !== true) this.acknowledge(bundle.lastMutationId, receivedAtMs);
     this.serverVersion = Math.max(this.serverVersion, bundle.serverVersion);
     this.recomputeProjection();
+    this.record({
+      kind: 'rebase',
+      upserts,
+      deletes,
+      retiredThrough: this.ackedMutationId,
+      meta: this.meta(),
+    });
     this.emit();
+    return 'applied';
   }
 
   /**
@@ -225,6 +483,98 @@ export class SyncEngine {
   }
 
   getStatus = (): SyncStatus => this.statusSnapshot;
+
+  private rebaseResync(bundle: PullBundle, receivedAtMs: number): RebaseOutcome {
+    const r = this.resync;
+    if (!r) throw new Error('no resync in progress');
+    const fresh = freshRecords(bundle, r.cursor);
+    const horizon = bundle.compactedThrough ?? 0;
+    if (bundle.authorityId !== undefined) {
+      if (r.authorityId === null) {
+        r.authorityId = bundle.authorityId;
+      } else if (r.authorityId !== bundle.authorityId) {
+        this.beginResync('authority');
+        return 'resync';
+      }
+    }
+    if (r.cursor !== 0 && r.cursor < horizon && r.horizon < horizon) {
+      // Compacted again while rebuilding: rows read so far may have lost their deletes.
+      this.beginResync(r.reason);
+      return 'resync';
+    }
+    r.horizon = Math.max(r.horizon, horizon);
+    for (const rec of fresh) {
+      setRow(r.staging, rec.table, rec.rowId, rec.deleted ? null : rec.data);
+      this.clock.observeAuthoritative(rec.hlc, receivedAtMs);
+    }
+    r.cursor = Math.max(r.cursor, bundle.serverVersion);
+    if (bundle.hasMore === true) return 'applied';
+
+    // Complete: swap the rebuilt base in at once, so the projection never shows a partial base.
+    this.resync = null;
+    this.baseTables = r.staging;
+    this.serverVersion = r.cursor;
+    this.authority = r.authorityId ?? this.authority;
+    this.compactedThrough = r.horizon;
+    if (r.reason === 'authority') {
+      // The new authority knows nothing of the old ids: renumber after its watermark for this
+      // client. Re-sent mutations keep their clocks, so any that did land there apply as no-ops.
+      const watermark = bundle.lastMutationId;
+      this.pending = this.pending.map((m, i) =>
+        Object.freeze({ ...m, mutationId: watermark + 1 + i }),
+      );
+      this.ackedMutationId = watermark;
+      this.nextMutationId = watermark + this.pending.length + 1;
+      this.epoch += 1;
+    } else {
+      this.acknowledge(bundle.lastMutationId, receivedAtMs);
+    }
+    this.recomputeProjection();
+    this.recordReplace();
+    this.emit();
+    return 'applied';
+  }
+
+  /** Retires pending mutations up to the authority's watermark for this client. */
+  private acknowledge(lastMutationId: number, receivedAtMs: number): void {
+    this.ackedMutationId = Math.max(this.ackedMutationId, lastMutationId);
+    // Ids the authority acknowledged but this replica never issued (a reused clientId) must not
+    // be issued again: they would be discarded as retries.
+    this.nextMutationId = Math.max(this.nextMutationId, this.ackedMutationId + 1);
+    const oldestAcked = this.pending.find((m) => m.mutationId <= this.ackedMutationId);
+    if (oldestAcked) {
+      this.lastRebaseLagMs = Math.max(0, receivedAtMs - oldestAcked.hlc.wallMs);
+    }
+    this.pending = this.pending.filter((m) => m.mutationId > this.ackedMutationId);
+    for (const id of this.pendingSeq.keys()) {
+      if (id <= this.ackedMutationId) this.pendingSeq.delete(id);
+    }
+  }
+
+  private meta(): ReplicaMeta {
+    return {
+      authorityId: this.authority,
+      serverVersion: this.serverVersion,
+      compactedThrough: this.compactedThrough,
+      ackedMutationId: this.ackedMutationId,
+      nextMutationId: this.nextMutationId,
+      clock: this.clock.snapshot(),
+    };
+  }
+
+  private record(change: ReplicaChange): number | null {
+    if (!this.sink) return null;
+    this.changeSeq += 1;
+    this.sink(change, this.changeSeq);
+    return this.changeSeq;
+  }
+
+  private recordReplace(): void {
+    const seq = this.record({ kind: 'replace', state: this.exportState() });
+    if (seq === null) return;
+    this.pendingSeq.clear();
+    for (const m of this.pending) this.pendingSeq.set(m.mutationId, seq);
+  }
 
   private recomputeProjection(): void {
     const next: TableMap = new Map();
@@ -247,6 +597,7 @@ export class SyncEngine {
       serverVersion: this.serverVersion,
       pendingCount: this.pending.length,
       lastRebaseLagMs: this.lastRebaseLagMs,
+      resyncing: this.resync?.reason ?? null,
     };
   }
 
@@ -257,7 +608,8 @@ export class SyncEngine {
       prev.online !== next.online ||
       prev.serverVersion !== next.serverVersion ||
       prev.pendingCount !== next.pendingCount ||
-      prev.lastRebaseLagMs !== next.lastRebaseLagMs
+      prev.lastRebaseLagMs !== next.lastRebaseLagMs ||
+      prev.resyncing !== next.resyncing
     ) {
       this.statusSnapshot = next;
     }

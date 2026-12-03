@@ -50,6 +50,8 @@ describe('HttpSyncTransport', () => {
           lastMutationId: 1,
           records: [],
           hasMore: false,
+          authorityId: 'auth-1',
+          compactedThrough: 0,
         }),
       );
     };
@@ -57,18 +59,25 @@ describe('HttpSyncTransport', () => {
     const engine = new SyncEngine('c1', 1);
     const m = engine.mutate('t', 'r', { v: 1 }, 1_000);
 
-    await expect(transport.push('c1', [m])).resolves.toMatchObject({ appliedCount: 1 });
+    await expect(transport.push('c1', [m], 'auth-1')).resolves.toMatchObject({ appliedCount: 1 });
     await expect(transport.pull('c1', 0)).resolves.toEqual({
       serverVersion: 1,
       lastMutationId: 1,
       records: [],
       hasMore: false,
+      authorityId: 'auth-1',
+      compactedThrough: 0,
     });
     expect(seen.map((s) => s.url)).toEqual([
       'http://authority.test/v1/sync',
       'http://authority.test/v1/sync',
     ]);
-    expect(seen[0]?.frame).toEqual({ kind: 'push', clientId: 'c1', mutations: [m] });
+    expect(seen[0]?.frame).toEqual({
+      kind: 'push',
+      clientId: 'c1',
+      mutations: [m],
+      authorityId: 'auth-1',
+    });
     expect(seen[1]?.frame).toEqual({ kind: 'pullRequest', clientId: 'c1', sinceVersion: 0 });
   });
 

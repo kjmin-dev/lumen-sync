@@ -39,6 +39,11 @@ pub struct ServerConfig {
     /// When set, `/v1/*` requires `Authorization: Bearer <token>` (or, on WebSocket upgrades, the
     /// `lumen-sync.bearer.<token>` subprotocol).
     pub auth_token: Option<String>,
+    /// When set, tombstones committed longer ago than this are purged every
+    /// `compaction_interval` (see `docs/design.md` §5). `None` keeps them forever.
+    pub tombstone_retention: Option<Duration>,
+    /// How often tombstone compaction runs; the first pass runs at startup.
+    pub compaction_interval: Duration,
 }
 
 impl Default for ServerConfig {
@@ -55,6 +60,8 @@ impl Default for ServerConfig {
             shutdown_grace: Duration::from_secs(10),
             cors_origins: Vec::new(),
             auth_token: None,
+            tombstone_retention: None,
+            compaction_interval: Duration::from_hours(1),
         }
     }
 }
@@ -66,6 +73,9 @@ impl ServerConfig {
         }
         if self.max_pull_records == 0 || self.max_connections == 0 {
             return Err("max pull records and max connections must be positive".to_owned());
+        }
+        if self.compaction_interval.is_zero() {
+            return Err("compaction interval must be positive".to_owned());
         }
         for origin in &self.cors_origins {
             let valid = origin.split_once("://").is_some_and(|(scheme, authority)| {

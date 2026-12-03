@@ -33,6 +33,7 @@ fn fixtures() -> Vec<(&'static str, SyncFrame)> {
                         patch: None,
                     },
                 ],
+                authority_id: Some("5f0c2a9e41d84b7c9a1e3d6b8f2c4e10".to_owned()),
             },
         ),
         (
@@ -77,6 +78,8 @@ fn fixtures() -> Vec<(&'static str, SyncFrame)> {
                     },
                 ],
                 has_more: true,
+                authority_id: "5f0c2a9e41d84b7c9a1e3d6b8f2c4e10".to_owned(),
+                compacted_through: 4,
             },
         ),
         (

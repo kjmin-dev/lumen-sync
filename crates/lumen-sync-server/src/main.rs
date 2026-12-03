@@ -54,6 +54,18 @@ struct Args {
     /// Time in-flight work gets to finish after SIGINT/SIGTERM, in milliseconds.
     #[arg(long, default_value_t = 10_000)]
     shutdown_grace_ms: u64,
+    /// Purge delete tombstones committed longer ago than this, in milliseconds. Replicas
+    /// offline for longer rebuild their base, and their writes older than the purged deletes
+    /// to rows the authority no longer holds are discarded. Unset keeps tombstones forever.
+    #[arg(long)]
+    tombstone_retention_ms: Option<u64>,
+    /// How often tombstone compaction runs, in milliseconds (first pass at startup).
+    #[arg(long, default_value_t = 3_600_000)]
+    compaction_interval_ms: u64,
+    /// Give the database a new authority id before serving. Use it once after restoring a
+    /// backup, so replicas that saw newer history rebuild instead of resuming past it.
+    #[arg(long)]
+    rotate_authority_id: bool,
 }
 
 impl Args {
@@ -67,6 +79,8 @@ impl Args {
             shutdown_grace: Duration::from_millis(self.shutdown_grace_ms),
             cors_origins: self.cors_origins.clone(),
             auth_token: self.auth_token.clone(),
+            tombstone_retention: self.tombstone_retention_ms.map(Duration::from_millis),
+            compaction_interval: Duration::from_millis(self.compaction_interval_ms),
             ..ServerConfig::default()
         }
     }
@@ -118,12 +132,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let args = Args::parse();
-    let engine = if args.db.as_os_str() == ":memory:" {
+    let mut engine = if args.db.as_os_str() == ":memory:" {
         SqliteAuthorityEngine::open_in_memory(1, args.max_drift_ms)?
     } else {
         SqliteAuthorityEngine::open(&args.db, 1, args.max_drift_ms)?
     }
     .with_limits(args.limits());
+    if args.rotate_authority_id {
+        let previous = engine.authority_id().to_owned();
+        let rotated = engine.rotate_authority_id()?;
+        info!(previous, authority_id = rotated, "authority id rotated");
+    }
     let app = App::new(engine, args.config())?;
 
     let listener = TcpListener::bind(args.listen).await?;
@@ -131,7 +150,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The bound address (not the requested one) is printed so `--listen 127.0.0.1:0` is usable
     // by test harnesses.
     println!("lumen-sync-server listening on http://{addr}");
-    info!(%addr, db = %args.db.display(), "authority ready");
+    info!(
+        %addr,
+        db = %args.db.display(),
+        authority_id = app.authority().authority_id(),
+        "authority ready"
+    );
 
     let (stop_tx, stop_rx) = watch::channel(false);
     tokio::spawn(async move {

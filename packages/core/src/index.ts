@@ -1,14 +1,29 @@
 export { compareHlc, HlcClock, type HlcTimestamp, MAX_HLC_LOGICAL } from './hlc.js';
 export {
   type AuthoritativeDelta,
+  type ChangeSink,
   type FieldValue,
   type PendingMutation,
   type PullBundle,
+  type RebaseOutcome,
+  type ReplicaChange,
+  type ReplicaMeta,
+  type ReplicaState,
+  type ResyncReason,
   type Row,
   type RowFields,
+  type RowKey,
+  type StoredRow,
   SyncEngine,
   type SyncStatus,
 } from './engine.js';
+export {
+  applyReplicaChanges,
+  MemoryReplicaStore,
+  type OpenReplicaOptions,
+  PersistedReplica,
+  type ReplicaStore,
+} from './persistence.js';
 export { type PeerPresence, PresenceRoom } from './presence.js';
 export {
   decodeFrame,
@@ -24,6 +39,7 @@ export {
   type SyncFrameKind,
 } from './wire.js';
 export {
+  AUTHORITY_RESET_CODES,
   DEFAULT_PUSH_BATCH,
   type EdgeSyncCoordinator,
   type FetchLike,

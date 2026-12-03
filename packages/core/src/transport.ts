@@ -6,7 +6,16 @@ import { decodeFrame, encodeFrame, type PushReceipt, type SyncFrame } from './wi
  * coordinator (ROADMAP milestone 4) implements the same contract.
  */
 export interface SyncTransport {
-  push(clientId: string, mutations: readonly PendingMutation[]): Promise<PushReceipt>;
+  /**
+   * `authorityId` is the authority the mutation ids belong to (`SyncEngine.authorityId`).
+   * Rejections should carry the authority's error code as a string `code` property, as
+   * `SyncHttpError` does: `syncOnce` recovers from `authority_mismatch` and `version_ahead`.
+   */
+  push(
+    clientId: string,
+    mutations: readonly PendingMutation[],
+    authorityId: string | null,
+  ): Promise<PushReceipt>;
   pull(clientId: string, sinceVersion: number): Promise<PullBundle>;
 }
 
@@ -77,8 +86,12 @@ export class HttpSyncTransport implements SyncTransport {
     this.timeoutMs = options.timeoutMs ?? 10_000;
   }
 
-  async push(clientId: string, mutations: readonly PendingMutation[]): Promise<PushReceipt> {
-    const reply = await this.exchange({ kind: 'push', clientId, mutations });
+  async push(
+    clientId: string,
+    mutations: readonly PendingMutation[],
+    authorityId: string | null,
+  ): Promise<PushReceipt> {
+    const reply = await this.exchange({ kind: 'push', clientId, mutations, authorityId });
     if (reply.kind !== 'pushAck') throw unexpected('pushAck', reply);
     return reply.receipt;
   }
@@ -91,6 +104,8 @@ export class HttpSyncTransport implements SyncTransport {
       lastMutationId: reply.lastMutationId,
       records: reply.records,
       hasMore: reply.hasMore,
+      authorityId: reply.authorityId,
+      compactedThrough: reply.compactedThrough,
     };
   }
 
@@ -121,13 +136,26 @@ export interface SyncRoundResult {
   readonly receipt: PushReceipt | null;
   /** The last (complete) pull page. */
   readonly bundle: PullBundle;
-  /** Pull pages applied in this round. */
+  /** Pull pages applied in this round, including discarded ones that started a resync. */
   readonly pages: number;
+  /** Times the base was rebuilt from version 0 during the round. */
+  readonly resyncs: number;
 }
 
 export interface SyncOnceOptions {
   readonly maxPushBatch?: number;
+  /** Resyncs one round may start before giving up with `resync_loop`. Defaults to 3. */
+  readonly maxResyncs?: number;
 }
+
+/**
+ * Codes after which the replica's base and mutation ids no longer match the authority: it was
+ * replaced (`authority_mismatch`) or restored from an older backup (`version_ahead`).
+ */
+export const AUTHORITY_RESET_CODES: ReadonlySet<string> = new Set([
+  'authority_mismatch',
+  'version_ahead',
+]);
 
 /** Splits `items` into consecutive chunks of at most `size`. */
 export function chunk<T>(items: readonly T[], size: number): T[][] {
@@ -137,44 +165,119 @@ export function chunk<T>(items: readonly T[], size: number): T[][] {
   return out;
 }
 
-async function pushInBatches(
-  transport: SyncTransport,
-  clientId: string,
-  batches: readonly (readonly PendingMutation[])[],
-  total: PushReceipt | null,
-): Promise<PushReceipt | null> {
-  const [batch, ...rest] = batches;
-  if (!batch) return total;
-  const receipt = await transport.push(clientId, batch);
-  return pushInBatches(transport, clientId, rest, {
+function addReceipts(total: PushReceipt | null, receipt: PushReceipt): PushReceipt {
+  return {
     ...receipt,
     appliedCount: (total?.appliedCount ?? 0) + receipt.appliedCount,
     deduplicatedCount: (total?.deduplicatedCount ?? 0) + receipt.deduplicatedCount,
-  });
+  };
 }
 
-async function pullAllPages(
-  engine: SyncEngine,
-  transport: SyncTransport,
-  now: () => number,
-  pages: number,
-): Promise<{ readonly bundle: PullBundle; readonly pages: number }> {
-  const since = engine.getStatus().serverVersion;
-  const bundle = await transport.pull(engine.clientId, since);
-  engine.rebase(bundle, now());
-  if (bundle.hasMore !== true) return { bundle, pages: pages + 1 };
-  if (bundle.serverVersion <= since) {
-    throw new SyncHttpError(200, 'stalled_pull', `partial page did not advance past ${since}`);
+interface Round {
+  readonly engine: SyncEngine;
+  readonly transport: SyncTransport;
+  readonly now: () => number;
+  readonly maxPushBatch: number;
+  readonly maxResyncs: number;
+  receipt: PushReceipt | null;
+  pages: number;
+  resyncs: number;
+}
+
+function countResync(round: Round): void {
+  round.resyncs += 1;
+  if (round.resyncs > round.maxResyncs) {
+    throw new SyncHttpError(
+      200,
+      'resync_loop',
+      `the authority demanded ${round.resyncs} resyncs in one round`,
+    );
   }
-  return pullAllPages(engine, transport, now, pages + 1);
+}
+
+async function pushBatches(
+  round: Round,
+  batches: readonly (readonly PendingMutation[])[],
+): Promise<void> {
+  const [batch, ...rest] = batches;
+  if (!batch) return;
+  const { engine } = round;
+  round.receipt = addReceipts(
+    round.receipt,
+    await round.transport.push(engine.clientId, batch, engine.authorityId),
+  );
+  await pushBatches(round, rest);
 }
 
 /**
- * One push + pull round: pushes every pending mutation in batches of `maxPushBatch` (retries
- * are safe, the authority deduplicates them), then pulls every page since the engine's
- * `serverVersion` and rebases each one. Pending mutations are only retired by the last page,
- * never by a push acknowledgement or a partial page, so the projection never flickers back to
- * stale base state.
+ * The authority's error code carried by a transport rejection. Read structurally rather than
+ * with `instanceof SyncHttpError`, so other transports (and duplicate copies of this package)
+ * only need a string `code`.
+ */
+function rejectionCode(error: unknown): string | null {
+  if (typeof error !== 'object' || error === null || !('code' in error)) return null;
+  return typeof error.code === 'string' ? error.code : null;
+}
+
+/** Pulls pages from `pullCursor()` until a complete page, restarting from 0 on `resync`. */
+async function pullAllPages(round: Round): Promise<PullBundle> {
+  const { engine } = round;
+  const since = engine.pullCursor();
+  const bundle = await round.transport.pull(engine.clientId, since);
+  round.pages += 1;
+  if (engine.rebase(bundle, round.now()) === 'resync') {
+    countResync(round);
+    return pullAllPages(round);
+  }
+  if (bundle.hasMore !== true) return bundle;
+  if (bundle.serverVersion <= since) {
+    throw new SyncHttpError(200, 'stalled_pull', `partial page did not advance past ${since}`);
+  }
+  return pullAllPages(round);
+}
+
+async function syncRound(round: Round): Promise<PullBundle> {
+  const { engine } = round;
+  const epoch = engine.mutationEpoch;
+  try {
+    // An authority resync must finish (and renumber) before anything is pushed.
+    if (engine.getStatus().resyncing === 'authority') await pullAllPages(round);
+    await pushBatches(round, chunk(engine.pushableMutations(), round.maxPushBatch));
+    const bundle = await pullAllPages(round);
+    // Renumbered during the pull: push the renumbered queue in another pass.
+    if (engine.mutationEpoch !== epoch && engine.pushableMutations().length > 0) {
+      return await syncRound(round);
+    }
+    return bundle;
+  } catch (error: unknown) {
+    const code = rejectionCode(error);
+    if (code === 'mutation_gap') {
+      // The authority's watermark for this client is behind mutations it acknowledged. If it
+      // was restored from an older backup, the pull says so with `version_ahead`.
+      const probe = await pullAllPages(round).then(
+        () => null,
+        (reason: unknown) => rejectionCode(reason),
+      );
+      if (probe === null || !AUTHORITY_RESET_CODES.has(probe)) throw error;
+    } else if (code === null || !AUTHORITY_RESET_CODES.has(code)) {
+      throw error;
+    }
+    countResync(round);
+    engine.beginResync('authority');
+    return syncRound(round);
+  }
+}
+
+/**
+ * One push + pull round: pushes every pushable mutation in batches of `maxPushBatch` (retries
+ * are safe, the authority deduplicates them), then pulls every page since the engine's cursor
+ * and rebases each one. Pending mutations are only retired by the last page, never by a push
+ * acknowledgement or a partial page, so the projection never flickers back to stale base state.
+ *
+ * When the authority was replaced or compacted past the replica, the round rebuilds the base
+ * from version 0 (and, for a new authority, renumbers and re-pushes pending mutations) before
+ * it returns. With a `PersistedReplica`, only durable mutations are pushed: `await
+ * replica.flush()` first to include the latest writes.
  */
 export async function syncOnce(
   engine: SyncEngine,
@@ -182,8 +285,16 @@ export async function syncOnce(
   now: () => number = Date.now,
   options: SyncOnceOptions = {},
 ): Promise<SyncRoundResult> {
-  const batches = chunk(engine.pendingMutations(), options.maxPushBatch ?? DEFAULT_PUSH_BATCH);
-  const receipt = await pushInBatches(transport, engine.clientId, batches, null);
-  const { bundle, pages } = await pullAllPages(engine, transport, now, 0);
-  return { receipt, bundle, pages };
+  const round: Round = {
+    engine,
+    transport,
+    now,
+    maxPushBatch: options.maxPushBatch ?? DEFAULT_PUSH_BATCH,
+    maxResyncs: options.maxResyncs ?? 3,
+    receipt: null,
+    pages: 0,
+    resyncs: 0,
+  };
+  const bundle = await syncRound(round);
+  return { receipt: round.receipt, bundle, pages: round.pages, resyncs: round.resyncs };
 }

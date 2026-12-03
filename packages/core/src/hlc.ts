@@ -26,8 +26,9 @@ export class HlcClock {
   private current: HlcTimestamp;
   private readonly maxDriftMs: number;
 
-  constructor(nodeId: number, initialWallMs = 0, maxDriftMs = 60_000) {
-    this.current = { wallMs: initialWallMs, logical: 0, nodeId };
+  /** `initialLogical` restores a persisted clock, so it never repeats a timestamp it issued. */
+  constructor(nodeId: number, initialWallMs = 0, maxDriftMs = 60_000, initialLogical = 0) {
+    this.current = { wallMs: initialWallMs, logical: initialLogical, nodeId };
     this.maxDriftMs = maxDriftMs;
   }
 
