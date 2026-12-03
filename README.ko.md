@@ -17,6 +17,7 @@
 | `crates/lumen-sync-core`   | Rust 1.100, SQLite WAL                             | HLC 시계, `LS` 바이너리 프레임 코덱, 멱등성 워터마크 기반 `SqliteAuthorityEngine`               |
 | `crates/lumen-sync-server` | Rust 1.100, Hyper, Tokio                           | 독립 실행형 동기화 데몬 (`lumen-sync-server`, HTTP `/v1/sync` · WebSocket `/v1/ws`)             |
 | `packages/core`            | TypeScript 7.1 (`tsrs`)                            | `@lumen-sync/core` 낙관적 `SyncEngine`, 리베이스 상태 머신, `PresenceRoom`, HTTP·WebSocket 전송 |
+| `packages/opfs`            | SQLite WASM, OPFS, Web Worker                      | `@lumen-sync/opfs` 브라우저 영속화: 탭을 닫거나 새로고침해도 replica와 오프라인 큐 유지         |
 | `packages/react`           | React 19, TypeScript 7.1                           | `@lumen-sync/react` 훅 (`SyncProvider`, `useQuery`, `useMutate`, `useSyncStatus`)               |
 | `apps/console`             | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core` | 분할 화면 네트워크 파티션 · 리베이스 시뮬레이션 콘솔                                            |
 
@@ -35,7 +36,7 @@ cargo run -p lumen-sync-server -- --db :memory: --listen 127.0.0.1:4480
 pnpm dev:console
 ```
 
-콘솔의 두 replica는 WebSocket(`/v1/ws`)으로 실시간 동기화되며, 행에 마우스를 올리면 다른 replica에 선택 상태(presence)가 표시됩니다.
+콘솔의 두 replica는 WebSocket(`/v1/ws`)으로 실시간 동기화되며, 행에 마우스를 올리면 다른 replica에 선택 상태(presence)가 표시됩니다. 두 replica는 OPFS에 저장되므로 오프라인 쓰기 후 새로고침해도 큐가 그대로 복원됩니다.
 
 localhost 밖으로 노출할 때는 토큰과 허용할 브라우저 origin을 지정합니다(전체 제한·타임아웃 옵션은 `--help`):
 
@@ -44,6 +45,21 @@ LUMEN_SYNC_AUTH_TOKEN=change-me-to-a-long-random-token \
   cargo run -p lumen-sync-server -- --db lumen-sync.db --listen 0.0.0.0:4480 \
   --cors-origin https://app.example
 ```
+
+## 영속화
+
+브라우저에서는 `@lumen-sync/opfs`가 replica를 Origin Private File System의 SQLite에 저장합니다. 저장은 전용 Worker에서 수행됩니다. replica를 다시 열면 네트워크 왕복 없이 client id, 기본 행, 대기 큐, 시계가 바로 복원됩니다. 쓰기는 디스크에 확정된 뒤에만 push되며, 한 replica는 한 번에 한 탭에서만 열 수 있습니다.
+
+```ts
+import { WebSocketSyncClient } from '@lumen-sync/core';
+import { openOpfsReplica } from '@lumen-sync/opfs';
+
+const replica = await openOpfsReplica('issues');
+replica.engine.mutate('issues', 'iss-2', { title: '탭을 닫아도 유지' });
+new WebSocketSyncClient(replica.engine, { url: 'wss://sync.example/v1/ws' }).start();
+```
+
+서버는 `--tombstone-retention-ms`로 오래된 삭제 tombstone을 정리할 수 있습니다. 정리 시점보다 오래 오프라인이었던 replica는 기본 상태를 자동으로 다시 구성합니다. 백업에서 데이터베이스를 복원한 뒤에는 서버를 `--rotate-authority-id`로 한 번 실행하세요([상세](docs/design.md#resync)).
 
 ## 라이선스
 
