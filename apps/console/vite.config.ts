@@ -19,4 +19,10 @@ export default defineConfig({
   plugins: [react(), tailwindcss()],
   server: { proxy },
   preview: { proxy },
+  // `main.tsx` awaits the replicas at the top level.
+  build: { target: 'es2024' },
+  // sqlite-wasm fetches `sqlite3.wasm` next to its own module, which pre-bundling would break.
+  optimizeDeps: { exclude: ['@sqlite.org/sqlite-wasm'] },
+  // The OPFS worker imports modules.
+  worker: { format: 'es' },
 });
