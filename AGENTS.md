@@ -4,15 +4,16 @@
 
 ## Directory map
 
-| Path                       | Ownership                                                                                                                                              |
-| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `crates/lumen-sync-core`   | `Hlc`, `SyncFrame` binary codec, and `SqliteAuthorityEngine`. Deterministic and synchronous; network transports stay out of this crate                 |
-| `crates/lumen-sync-server` | Tokio + Hyper daemon wrapping `SqliteAuthorityEngine`: `POST /v1/sync`, the `GET /v1/ws` session, limits, auth, and graceful shutdown                  |
-| `packages/core`            | `@lumen-sync/core`: `SyncEngine` rebase projection, `HlcClock`, `PresenceRoom`, `LS` codec, `HttpSyncTransport`, `syncOnce`, and `WebSocketSyncClient` |
-| `packages/react`           | `@lumen-sync/react`: `useSyncExternalStore` bindings with referentially stable query snapshots, plus `useConnection`                                   |
-| `apps/console`             | `@lumen-sync/console`: split-screen network partition and rebase playground                                                                            |
-| `fixtures/wire`            | Byte-exact `LS` frames checked by both the Rust and TypeScript codecs                                                                                  |
-| `docs/design.md`           | Canonical consistency model, wire protocol, and authority storage rules                                                                                |
+| Path                       | Ownership                                                                                                                                 |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `crates/lumen-sync-core`   | `Hlc`, `SyncFrame` binary codec, and `SqliteAuthorityEngine`. Deterministic and synchronous; network transports stay out of this crate    |
+| `crates/lumen-sync-server` | Tokio + Hyper daemon wrapping `SqliteAuthorityEngine`: `POST /v1/sync`, the `GET /v1/ws` session, limits, auth, and graceful shutdown     |
+| `packages/core`            | `@lumen-sync/core`: `SyncEngine` rebase projection and resync, `HlcClock`, `PresenceRoom`, `LS` codec, transports, and `PersistedReplica` |
+| `packages/opfs`            | `@lumen-sync/opfs`: `ReplicaStore` on SQLite (`@sqlite.org/sqlite-wasm`, `opfs-sahpool`) in a dedicated worker, one Web Lock per replica  |
+| `packages/react`           | `@lumen-sync/react`: `useSyncExternalStore` bindings with referentially stable query snapshots, plus `useConnection`                      |
+| `apps/console`             | `@lumen-sync/console`: split-screen network partition and rebase playground                                                               |
+| `fixtures/wire`            | Byte-exact `LS` frames checked by both the Rust and TypeScript codecs                                                                     |
+| `docs/design.md`           | Canonical consistency model, wire protocol, and authority storage rules                                                                   |
 
 ## Engineering invariants
 
@@ -22,6 +23,7 @@
 4. **Bounded clock drift.** Remote HLC wall timestamps exceeding `physical_now_ms + max_drift_ms` are rejected before entering authority storage, preventing a rogue client clock from pinning LWW winners into the future.
 5. **One wire format in two languages.** `SyncFrame` changes land in Rust, TypeScript, and `fixtures/wire` together; the fixture tests and `mise run check:e2e` must pass.
 6. **Zero `unsafe` Rust and zero `any` TypeScript.** Enforced by Cargo workspace lints and `oxlint`.
+7. **Durable before pushed, rebuilt before resent.** A persisted replica pushes only mutations its `ReplicaStore` has confirmed (`pushableMutations`), and each store `write` is one atomic batch. During an `authority` resync, nothing is pushed until the complete page renumbers the queue. A rebuilt base replaces the visible one only on a complete page (see `docs/design.md` §6).
 
 ## Commands
 

@@ -1,4 +1,3 @@
-import { createServer, type Server, type Socket, connect } from 'node:net';
 import { afterEach, describe, expect, inject, it } from 'vitest';
 import {
   HttpSyncTransport,
@@ -7,15 +6,12 @@ import {
   WebSocketSyncClient,
   type WebSocketSyncOptions,
 } from '../src/index.js';
+import { sleep, startProxy, until, wsUrlOf } from './harness.js';
 
 const httpUrl = inject('authorityUrl');
 const http = new HttpSyncTransport(httpUrl);
 let sequence = 0;
 const running: WebSocketSyncClient[] = [];
-
-function wsUrlOf(base: string): string {
-  return `${base.replace(/^http/, 'ws')}/v1/ws`;
-}
 
 function engine(name: string): SyncEngine {
   sequence += 1;
@@ -46,22 +42,6 @@ afterEach(() => {
   for (const client of running.splice(0)) client.stop();
 });
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-/** Resolves once `predicate` holds, polling every few milliseconds. */
-async function until(predicate: () => boolean, what: string, timeoutMs = 15_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  const poll = async (): Promise<void> => {
-    if (predicate()) return;
-    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
-    await sleep(2);
-    return poll();
-  };
-  return poll();
-}
-
 /** Subscribed and caught up: the first complete page of the current session has arrived. */
 function ready(client: WebSocketSyncClient): boolean {
   const snap = client.getSnapshot();
@@ -77,49 +57,6 @@ async function authorityRows(tableName: string): Promise<readonly Record<string,
 function percentile(samples: readonly number[], p: number): number {
   const sorted = samples.toSorted((a, b) => a - b);
   return sorted[Math.min(sorted.length - 1, Math.ceil((p / 100) * sorted.length) - 1)] ?? NaN;
-}
-
-/** TCP proxy whose live connections can be reset at will, as a flaky network would. */
-async function startProxy(target: URL): Promise<{
-  readonly url: string;
-  readonly resetAll: () => number;
-  readonly close: () => Promise<void>;
-}> {
-  const sockets = new Set<Socket>();
-  const server: Server = createServer((inbound) => {
-    const outbound = connect(Number(target.port), target.hostname);
-    sockets.add(inbound);
-    sockets.add(outbound);
-    const cleanup = () => {
-      inbound.destroy();
-      outbound.destroy();
-      sockets.delete(inbound);
-      sockets.delete(outbound);
-    };
-    for (const socket of [inbound, outbound]) {
-      socket.on('error', cleanup);
-      socket.on('close', cleanup);
-    }
-    inbound.pipe(outbound);
-    outbound.pipe(inbound);
-  });
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const address = server.address();
-  if (address === null || typeof address === 'string') throw new Error('proxy has no port');
-  return {
-    url: `http://127.0.0.1:${address.port}`,
-    resetAll: () => {
-      const count = sockets.size;
-      for (const socket of sockets) socket.resetAndDestroy();
-      sockets.clear();
-      return count;
-    },
-    close: () =>
-      new Promise<void>((resolve) => {
-        for (const socket of sockets) socket.destroy();
-        server.close(() => resolve());
-      }),
-  };
 }
 
 describe('WebSocket transport against lumen-sync-server', () => {
@@ -161,7 +98,7 @@ describe('WebSocket transport against lumen-sync-server', () => {
   });
 
   it('loses no mutation across 50 forced socket drops', async () => {
-    const proxy = await startProxy(new URL(httpUrl));
+    const proxy = await startProxy(httpUrl);
     try {
       const replica = engine('chaos');
       const notes = table('chaos');

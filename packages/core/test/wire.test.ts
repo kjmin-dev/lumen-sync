@@ -25,6 +25,7 @@ const FIXTURES: Readonly<Record<string, SyncFrame>> = {
         patch: null,
       },
     ],
+    authorityId: '5f0c2a9e41d84b7c9a1e3d6b8f2c4e10',
   },
   push_ack: {
     kind: 'pushAck',
@@ -54,6 +55,8 @@ const FIXTURES: Readonly<Record<string, SyncFrame>> = {
       },
     ],
     hasMore: true,
+    authorityId: '5f0c2a9e41d84b7c9a1e3d6b8f2c4e10',
+    compactedThrough: 4,
   },
   presence: {
     kind: 'presence',
@@ -113,7 +116,21 @@ describe('LS frame codec parity with lumen_sync_core::SyncFrame', () => {
       ['negative', frameWith('{"kind":"ping","sentAtMs":-1}', 6)],
       [
         'missing hasMore',
-        frameWith('{"kind":"pullDelta","serverVersion":1,"lastMutationId":0,"records":[]}', 4),
+        frameWith(
+          '{"kind":"pullDelta","serverVersion":1,"lastMutationId":0,"records":[],"authorityId":"a","compactedThrough":0}',
+          4,
+        ),
+      ],
+      [
+        'missing authorityId',
+        frameWith(
+          '{"kind":"pullDelta","serverVersion":1,"lastMutationId":0,"records":[],"hasMore":false,"compactedThrough":0}',
+          4,
+        ),
+      ],
+      [
+        'numeric push authorityId',
+        frameWith('{"kind":"push","clientId":"c","mutations":[],"authorityId":7}', 1),
       ],
       ['error without code', frameWith('{"kind":"error","message":"x"}', 8)],
       [

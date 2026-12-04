@@ -77,8 +77,8 @@ describe('TypeScript replicas against lumen-sync-server', () => {
     expect(a.getStatus().pendingCount + b.getStatus().pendingCount).toBe(500);
 
     // Partition heals: both replicas push their offline queues, then both pull.
-    await transport.push(a.clientId, a.pendingMutations());
-    await transport.push(b.clientId, b.pendingMutations());
+    await transport.push(a.clientId, a.pendingMutations(), null);
+    await transport.push(b.clientId, b.pendingMutations(), null);
     const [roundA, roundB] = await Promise.all([syncOnce(a, transport), syncOnce(b, transport)]);
     // syncOnce re-pushed everything; the authority deduplicated all of it.
     expect(roundA.receipt?.appliedCount).toBe(0);
@@ -99,11 +99,11 @@ describe('TypeScript replicas against lumen-sync-server', () => {
     a.mutate(notes, 'n2', { body: 'two' });
     const batch = a.pendingMutations();
 
-    const first = await transport.push(a.clientId, batch);
+    const first = await transport.push(a.clientId, batch, null);
     expect(first).toMatchObject({ appliedCount: 2, deduplicatedCount: 0, lastMutationId: 2 });
     const retries = await Array.from({ length: 10 }).reduce<Promise<PushReceipt[]>>(
       // Retries are deliberately sequential, as a client resending after timeouts would be.
-      async (done) => [...(await done), await transport.push(a.clientId, batch)],
+      async (done) => [...(await done), await transport.push(a.clientId, batch, null)],
       Promise.resolve([]),
     );
     expect(retries).toEqual(
@@ -115,7 +115,7 @@ describe('TypeScript replicas against lumen-sync-server', () => {
     const a = replica('partial');
     const tasks = table('tasks');
     const m1 = a.mutate(tasks, 't1', { title: 'Draft', done: false });
-    const receipt = await transport.push(a.clientId, [m1]);
+    const receipt = await transport.push(a.clientId, [m1], null);
     a.mutate(tasks, 't1', { done: true });
 
     // One complete page holding just the row m1 produced (earlier suites filled other pages).
@@ -181,7 +181,7 @@ describe('TypeScript replicas against lumen-sync-server', () => {
     const notes = table('notes');
     const m1 = a.mutate(notes, 'n1', { body: 'x' });
     const gap: PendingMutation = { ...m1, mutationId: 3 };
-    await expect(transport.push(a.clientId, [gap])).rejects.toMatchObject({
+    await expect(transport.push(a.clientId, [gap], null)).rejects.toMatchObject({
       status: 422,
       code: 'mutation_gap',
     });
@@ -190,11 +190,11 @@ describe('TypeScript replicas against lumen-sync-server', () => {
       ...m1,
       hlc: { ...m1.hlc, wallMs: Date.now() + 3_600_000 },
     };
-    const error = await transport.push(a.clientId, [rogue]).catch((e: unknown) => e);
+    const error = await transport.push(a.clientId, [rogue], null).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(SyncHttpError);
     expect(error).toMatchObject({ code: 'clock_drift_exceeded' });
 
-    await expect(transport.push('someone-else', [m1])).rejects.toMatchObject({
+    await expect(transport.push('someone-else', [m1], null)).rejects.toMatchObject({
       code: 'invalid_push',
     });
     const bundle = await transport.pull(a.clientId, 0);

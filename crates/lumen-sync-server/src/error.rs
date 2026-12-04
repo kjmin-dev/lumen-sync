@@ -45,7 +45,9 @@ impl From<SyncError> for ApiError {
     fn from(err: SyncError) -> Self {
         let status = match &err {
             SyncError::InvalidFrame(_) | SyncError::Json(_) => StatusCode::BAD_REQUEST,
-            SyncError::VersionAhead { .. } => StatusCode::CONFLICT,
+            SyncError::VersionAhead { .. } | SyncError::AuthorityMismatch { .. } => {
+                StatusCode::CONFLICT
+            }
             SyncError::LimitExceeded(_) => StatusCode::PAYLOAD_TOO_LARGE,
             SyncError::ClockDriftExceeded { .. }
             | SyncError::LogicalOverflow

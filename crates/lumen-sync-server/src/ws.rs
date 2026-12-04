@@ -269,11 +269,17 @@ impl Session {
             SyncFrame::Push {
                 client_id,
                 mutations,
+                authority_id,
             } => {
                 if let Err(err) = self.bind(&client_id) {
                     return self.reject_and_close(sink, err, CloseCode::Policy).await;
                 }
-                match self.app.authority.push(client_id, mutations).await {
+                match self
+                    .app
+                    .authority
+                    .push(client_id, mutations, authority_id)
+                    .await
+                {
                     Ok(receipt) => {
                         if self
                             .send(sink, SyncFrame::PushAck { receipt })

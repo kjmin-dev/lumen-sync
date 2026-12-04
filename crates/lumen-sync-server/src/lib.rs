@@ -127,6 +127,13 @@ pub async fn serve(
 ) -> std::io::Result<()> {
     let (drain_tx, mut drain_rx) = mpsc::channel::<()>(1);
     let mut stop = shutdown.clone();
+    if let Some(retention) = app.config.tombstone_retention {
+        tokio::spawn(compact_periodically(
+            Arc::clone(&app),
+            retention,
+            shutdown.clone(),
+        ));
+    }
     loop {
         tokio::select! {
             biased;
@@ -166,6 +173,35 @@ pub async fn serve(
         warn!("shutdown grace elapsed with connections still open");
     }
     Ok(())
+}
+
+/// Purges old tombstones at startup and then every [`ServerConfig::compaction_interval`] until
+/// shutdown. Failures are logged and retried on the next tick.
+async fn compact_periodically(
+    app: Arc<App>,
+    retention: Duration,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut ticks = tokio::time::interval(app.config.compaction_interval);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            biased;
+            () = stopped(&mut shutdown) => return,
+            _ = ticks.tick() => {}
+        }
+        match app.authority.compact(retention).await {
+            Ok(done) if done.purged > 0 => info!(
+                purged = done.purged,
+                compacted_through = done.compacted_through,
+                "purged tombstones"
+            ),
+            Ok(_) => {}
+            Err(err) => {
+                warn!(code = err.code, message = %err.message, "tombstone compaction failed");
+            }
+        }
+    }
 }
 
 /// Resolves once shutdown is requested or the shutdown sender is gone. The `watch::Ref` that

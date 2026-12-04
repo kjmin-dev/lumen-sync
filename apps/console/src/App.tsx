@@ -1,35 +1,10 @@
-import { SyncEngine, WebSocketSyncClient } from '@lumen-sync/core';
 import { SyncProvider, useConnection, useMutate, useQuery, useSyncStatus } from '@lumen-sync/react';
 import { createChart, type LinePoint, type SeriesApi } from '@lumen-ticks/core';
 import { useEffect, useRef, useState } from 'react';
+import { type Replica, resetReplicas } from './replicas.js';
 
-/** Same-origin socket; `vite.config.ts` proxies `/v1` (WebSocket included) to the authority. */
-const SOCKET_URL = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/v1/ws`;
 const PRESENCE_ROOM = 'issues';
 const MAX_SAMPLES = 300;
-
-interface Replica {
-  readonly label: string;
-  readonly color: string;
-  readonly engine: SyncEngine;
-  readonly client: WebSocketSyncClient;
-}
-
-function randomNodeId(): number {
-  return crypto.getRandomValues(new Uint32Array(1))[0] ?? 1;
-}
-
-/**
- * Mutation ids restart at 1 for every in-memory engine, so each page load needs a client id the
- * authority has not seen yet (durable replica state is ROADMAP milestone 3).
- */
-function createReplica(label: string, prefix: string, color: string): Replica {
-  const session = crypto.randomUUID().slice(0, 8);
-  const engine = new SyncEngine(`${prefix}-${session}`, randomNodeId());
-  // A short heartbeat keeps the round-trip chart lively.
-  const client = new WebSocketSyncClient(engine, { url: SOCKET_URL, heartbeatMs: 1_000 });
-  return { label, color, engine, client };
-}
 
 const CONNECTION_STYLE: Readonly<Record<string, string>> = {
   open: 'border-emerald-700/60 bg-emerald-950/40 text-emerald-300',
@@ -73,6 +48,12 @@ function ReplicaPane({
             {replica.label}
           </h3>
           <p className="font-mono text-[10px] text-zinc-500">{replica.engine.clientId}</p>
+          <p className="font-mono text-[10px] text-zinc-500">
+            {replica.storageNote ??
+              `OPFS · ${replica.restored ? 'restored' : 'new'} · authority ${
+                replica.engine.authorityId?.slice(0, 8) ?? '—'
+              }`}
+          </p>
         </div>
         <div className="flex flex-col items-end gap-1">
           <span
@@ -84,6 +65,11 @@ function ReplicaPane({
           <span className="font-mono text-xs text-zinc-400">
             v{status.serverVersion} · pending {status.pendingCount} · sessions {connection.sessions}
           </span>
+          {status.resyncing ? (
+            <span className="rounded-md border border-violet-700/60 bg-violet-950/40 px-2 py-0.5 font-mono text-[11px] text-violet-300">
+              resyncing: {status.resyncing === 'authority' ? 'new authority' : 'compacted'}
+            </span>
+          ) : null}
         </div>
       </div>
       <div className="flex flex-wrap gap-2">
@@ -230,11 +216,8 @@ function useRoundTripChart(replicas: readonly Replica[]) {
   return chartRef;
 }
 
-export function App() {
-  const [replicas] = useState<readonly Replica[]>(() => [
-    createReplica('Replica A', 'console-a', '#38bdf8'),
-    createReplica('Replica B', 'console-b', '#fbbf24'),
-  ]);
+export function App({ replicas }: { readonly replicas: readonly Replica[] }) {
+  const [resetting, setResetting] = useState(false);
   const health = useAuthorityHealth();
   const chartRef = useRoundTripChart(replicas);
 
@@ -266,7 +249,20 @@ export function App() {
           </p>
           <h1 className="text-2xl font-semibold tracking-tight">Split-Screen Chaos Playground</h1>
         </div>
-        <span className="font-mono text-xs text-zinc-400">{health}</span>
+        <div className="flex items-center gap-3">
+          <span className="font-mono text-xs text-zinc-400">{health}</span>
+          <button
+            type="button"
+            disabled={resetting}
+            onClick={() => {
+              setResetting(true);
+              void resetReplicas(replicas);
+            }}
+            className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:border-rose-700 disabled:opacity-40"
+          >
+            Reset local data
+          </button>
+        </div>
       </header>
 
       <section className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
@@ -276,7 +272,8 @@ export function App() {
         <div ref={chartRef} className="h-[180px] w-full overflow-hidden rounded-lg" />
         <p className="mt-2 text-xs text-zinc-500">
           Hover a row to share your selection with the other replica (presence). Partition a replica
-          to queue writes offline; drop its socket to watch it reconnect and resend.
+          to queue writes offline, then reload the page: both replicas come back from OPFS with
+          their queued writes, which sync as soon as the reloaded page connects.
         </p>
       </section>
 

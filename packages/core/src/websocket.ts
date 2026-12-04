@@ -1,6 +1,6 @@
 import type { SyncEngine } from './engine.js';
 import { type PeerPresence, PresenceRoom } from './presence.js';
-import { chunk, DEFAULT_PUSH_BATCH } from './transport.js';
+import { AUTHORITY_RESET_CODES, chunk, DEFAULT_PUSH_BATCH } from './transport.js';
 import { decodeFrame, encodeFrame, type PresenceState, type SyncFrame } from './wire.js';
 
 /** Subprotocol the authority expects; it echoes it back on upgrade. */
@@ -37,8 +37,8 @@ export type WebSocketFactory = (url: string, protocols: string[]) => WebSocketLi
  * - `open`: subscribed; deltas and presence stream in, pending writes stream out.
  * - `backoff`: waiting to reconnect after a drop.
  * - `offline`: the engine is partitioned (`setOnline(false)`); no socket is held.
- * - `failed`: the authority cannot serve this replica (`version_ahead`); call `stop()` and
- *   recreate the replica.
+ * - `failed`: the authority kept demanding resyncs (`maxResyncs` in a row without completing
+ *   one); call `stop()` and investigate `lastError`.
  * - `stopped`: `stop()` was called or `start()` was never called.
  */
 export type ConnectionState = 'connecting' | 'open' | 'backoff' | 'offline' | 'failed' | 'stopped';
@@ -73,14 +73,13 @@ export interface WebSocketSyncOptions {
   /** Drop and reconnect when nothing arrived for this long (half-open sockets). */
   readonly heartbeatTimeoutMs?: number;
   readonly maxPushBatch?: number;
+  /** Consecutive resyncs started without one completing before the client gives up. */
+  readonly maxResyncs?: number;
   readonly presenceTtlMs?: number;
   /** Jitter source in `[0, 1)`. */
   readonly random?: () => number;
   readonly now?: () => number;
 }
-
-/** Codes after which reconnecting cannot help. */
-const FATAL_CODES: ReadonlySet<string> = new Set(['version_ahead']);
 
 function defaultSocket(url: string, protocols: string[]): WebSocketLike {
   return new globalThis.WebSocket(url, protocols);
@@ -93,9 +92,13 @@ function defaultSocket(url: string, protocols: string[]): WebSocketLike {
  * sessions in a room.
  *
  * Delivery is at-least-once with exactly-once effect: on every (re)connect the client
- * resubscribes from the engine's `serverVersion` and resends every pending mutation; the
+ * resubscribes from the engine's `pullCursor()` and resends every pushable mutation; the
  * authority deduplicates the ones it already committed. Pending mutations are retired only by
  * complete `pullDelta` pages, never by `pushAck`, so a dropped socket can lose nothing.
+ *
+ * When a page or an error shows that the base must be rebuilt (a new or restored authority, or
+ * a compaction horizon the replica is behind), the client starts the engine's resync and opens a
+ * fresh session from version 0, since pages already in flight answer the old cursor.
  */
 export class WebSocketSyncClient {
   readonly presence: PresenceRoom;
@@ -108,13 +111,17 @@ export class WebSocketSyncClient {
   private readonly heartbeatMs: number;
   private readonly heartbeatTimeoutMs: number;
   private readonly maxPushBatch: number;
+  private readonly maxResyncs: number;
   private readonly random: () => number;
   private readonly now: () => number;
 
   private started = false;
   private socket: WebSocketLike | null = null;
-  /** Highest mutation id sent on the current socket. */
+  /** Highest mutation id sent on the current socket, under numbering `sentEpoch`. */
   private sentThrough = 0;
+  private sentEpoch = 0;
+  /** Resyncs started since the last complete page. */
+  private resyncStreak = 0;
   private lastInboundMs = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
@@ -143,6 +150,7 @@ export class WebSocketSyncClient {
     this.heartbeatMs = options.heartbeatMs ?? 10_000;
     this.heartbeatTimeoutMs = options.heartbeatTimeoutMs ?? this.heartbeatMs * 2.5;
     this.maxPushBatch = options.maxPushBatch ?? DEFAULT_PUSH_BATCH;
+    this.maxResyncs = options.maxResyncs ?? 3;
     this.random = options.random ?? Math.random;
     this.now = options.now ?? Date.now;
     this.presence = new PresenceRoom(options.presenceTtlMs);
@@ -223,6 +231,7 @@ export class WebSocketSyncClient {
     ws.binaryType = 'arraybuffer';
     this.socket = ws;
     this.sentThrough = 0;
+    this.sentEpoch = this.engine.mutationEpoch;
     // Events from a socket this client already replaced are ignored by identity.
     ws.addEventListener('open', () => {
       if (this.socket !== ws) return;
@@ -231,7 +240,7 @@ export class WebSocketSyncClient {
       this.send({
         kind: 'pullRequest',
         clientId: this.engine.clientId,
-        sinceVersion: this.engine.getStatus().serverVersion,
+        sinceVersion: this.engine.pullCursor(),
       });
       for (const state of this.ownPresence.values()) this.send({ kind: 'presence', state });
       this.flushPending();
@@ -269,16 +278,27 @@ export class WebSocketSyncClient {
     }
     switch (frame.kind) {
       case 'pullDelta': {
-        this.engine.rebase(
+        const outcome = this.engine.rebase(
           {
             serverVersion: frame.serverVersion,
             lastMutationId: frame.lastMutationId,
             records: frame.records,
             hasMore: frame.hasMore,
+            authorityId: frame.authorityId,
+            compactedThrough: frame.compactedThrough,
           },
           this.now(),
         );
-        if (!frame.hasMore && this.snapshot.attempt !== 0) this.update({ attempt: 0 });
+        if (outcome === 'resync') {
+          this.restartForResync(`resync (${this.engine.getStatus().resyncing ?? 'base'})`);
+          return;
+        }
+        if (!frame.hasMore && this.engine.getStatus().resyncing === null) {
+          this.resyncStreak = 0;
+          if (this.snapshot.attempt !== 0) this.update({ attempt: 0 });
+          // A completed authority resync renumbered the queue: send it now.
+          this.flushPending();
+        }
         return;
       }
       case 'presence':
@@ -292,8 +312,9 @@ export class WebSocketSyncClient {
         return;
       case 'error':
         this.recordError(frame.code, frame.message);
-        if (FATAL_CODES.has(frame.code)) {
-          this.fail();
+        if (AUTHORITY_RESET_CODES.has(frame.code)) {
+          this.engine.beginResync('authority');
+          this.restartForResync(frame.code);
         } else {
           // Pushes already in flight after a rejected one would only hit `mutation_gap`; a new
           // session resends every pending mutation from the acknowledged watermark.
@@ -308,11 +329,33 @@ export class WebSocketSyncClient {
 
   private flushPending(): void {
     if (this.socket?.readyState !== OPEN) return;
-    const unsent = this.engine.pendingMutations().filter((m) => m.mutationId > this.sentThrough);
+    if (this.sentEpoch !== this.engine.mutationEpoch) {
+      this.sentEpoch = this.engine.mutationEpoch;
+      this.sentThrough = 0;
+    }
+    const unsent = this.engine.pushableMutations().filter((m) => m.mutationId > this.sentThrough);
+    const { clientId, authorityId } = this.engine;
     for (const mutations of chunk(unsent, this.maxPushBatch)) {
-      if (!this.send({ kind: 'push', clientId: this.engine.clientId, mutations })) return;
+      if (!this.send({ kind: 'push', clientId, mutations, authorityId })) return;
       this.sentThrough = mutations.at(-1)?.mutationId ?? this.sentThrough;
     }
+  }
+
+  /**
+   * Replaces the session right away (no backoff): the next one subscribes from the engine's
+   * resync cursor. Gives up after `maxResyncs` resyncs in a row that never completed.
+   */
+  private restartForResync(reason: string): void {
+    this.resyncStreak += 1;
+    if (this.resyncStreak > this.maxResyncs) {
+      this.recordError('resync_loop', `${this.resyncStreak} resyncs without completing one`);
+      this.fail();
+      return;
+    }
+    this.closeSocket(4001, reason);
+    this.clearReconnect();
+    if (this.started && this.engine.getStatus().online) this.connect();
+    else this.scheduleReconnect();
   }
 
   private send(frame: SyncFrame): boolean {

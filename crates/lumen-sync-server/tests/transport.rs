@@ -8,7 +8,7 @@ use common::{
     Received, TOKEN, assert_silent, mutation, post_frame, raw_http, read_reply, recv, recv_any,
     recv_close, send, start, subscribe, try_ws_connect, ws_connect,
 };
-use lumen_sync_core::{PresenceState, SyncFrame};
+use lumen_sync_core::{Hlc, MutationEnvelope, PresenceState, SyncFrame};
 use lumen_sync_server::ServerConfig;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
@@ -33,6 +33,7 @@ fn push(client: &str, ids: std::ops::RangeInclusive<u64>) -> SyncFrame {
         mutations: ids
             .map(|id| mutation(client, id, &format!("{client}-r{id}")))
             .collect(),
+        authority_id: None,
     }
 }
 
@@ -42,6 +43,7 @@ fn delta_rows(frame: &SyncFrame) -> (u64, u64, Vec<String>, bool) {
         last_mutation_id,
         records,
         has_more,
+        ..
     } = frame
     else {
         panic!("expected pullDelta, got {frame:?}");
@@ -499,4 +501,131 @@ async fn idle_sessions_time_out_and_shutdown_says_going_away() {
         TcpStream::connect(server.addr).await.is_err(),
         "listener is closed"
     );
+}
+
+/// `(authority_id, compacted_through, row ids)` of a page.
+fn page_identity(frame: &SyncFrame) -> (String, u64, Vec<String>) {
+    let SyncFrame::PullDelta {
+        authority_id,
+        compacted_through,
+        records,
+        ..
+    } = frame
+    else {
+        panic!("expected pullDelta, got {frame:?}");
+    };
+    (
+        authority_id.clone(),
+        *compacted_through,
+        records.iter().map(|r| r.row_id.clone()).collect(),
+    )
+}
+
+fn delete(client: &str, id: u64, row: &str) -> MutationEnvelope {
+    MutationEnvelope {
+        patch: None,
+        hlc: Hlc::new(common::now_ms(), 1, 2),
+        ..mutation(client, id, row)
+    }
+}
+
+#[tokio::test]
+async fn replicas_learn_the_authority_identity_and_compaction_horizon() {
+    let server = start(ServerConfig::default()).await;
+    let id = server.app.authority().authority_id().to_owned();
+    let health = raw_http(
+        server.addr,
+        b"GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let body: serde_json::Value = serde_json::from_slice(&health.body).expect("json");
+    assert_eq!(body["authorityId"], id.as_str());
+
+    let mut ws = ws_connect(server.addr, &[]).await;
+    send(&mut ws, &subscribe("r", 0)).await;
+    assert_eq!(page_identity(&recv(&mut ws).await), (id.clone(), 0, vec![]));
+
+    // A push addressed to another authority is refused before storage; the session survives.
+    send(
+        &mut ws,
+        &SyncFrame::Push {
+            client_id: "r".to_owned(),
+            mutations: vec![mutation("r", 1, "a")],
+            authority_id: Some("0123456789abcdef0123456789abcdef".to_owned()),
+        },
+    )
+    .await;
+    let SyncFrame::Error { code, .. } = recv(&mut ws).await else {
+        panic!("expected error");
+    };
+    assert_eq!(code, "authority_mismatch");
+    assert_eq!(
+        server.app.authority().current_version().await.expect("v"),
+        0
+    );
+
+    send(
+        &mut ws,
+        &SyncFrame::Push {
+            client_id: "r".to_owned(),
+            mutations: vec![
+                mutation("r", 1, "a"),
+                mutation("r", 2, "b"),
+                delete("r", 3, "a"),
+            ],
+            authority_id: Some(id.clone()),
+        },
+    )
+    .await;
+    assert!(matches!(recv(&mut ws).await, SyncFrame::PushAck { .. }));
+    assert_eq!(
+        page_identity(&recv(&mut ws).await),
+        (id.clone(), 0, vec!["b".into(), "a".into()])
+    );
+
+    // Purge the tombstone of `a` (version 3); fresh replicas no longer see it.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let compaction = server
+        .app
+        .authority()
+        .compact(Duration::ZERO)
+        .await
+        .expect("compact");
+    assert_eq!((compaction.purged, compaction.compacted_through), (1, 3));
+    let fresh = post_frame(server.addr, &subscribe("fresh", 0), "")
+        .await
+        .frame();
+    assert_eq!(page_identity(&fresh), (id, 3, vec!["b".into()]));
+}
+
+#[tokio::test]
+async fn tombstones_are_compacted_on_a_schedule_when_retention_is_set() {
+    let server = start(ServerConfig {
+        tombstone_retention: Some(Duration::ZERO),
+        compaction_interval: Duration::from_millis(20),
+        ..ServerConfig::default()
+    })
+    .await;
+    let frame = SyncFrame::Push {
+        client_id: "s".to_owned(),
+        mutations: vec![mutation("s", 1, "x"), delete("s", 2, "x")],
+        authority_id: None,
+    };
+    assert!(matches!(
+        post_frame(server.addr, &frame, "").await.frame(),
+        SyncFrame::PushAck { .. }
+    ));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let page = post_frame(server.addr, &subscribe("s", 0), "")
+            .await
+            .frame();
+        let (_, horizon, rows) = page_identity(&page);
+        if horizon == 2 {
+            assert!(rows.is_empty(), "the purged tombstone is gone");
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "compaction never ran");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }

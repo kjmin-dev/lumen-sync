@@ -87,7 +87,11 @@ async fn route(
             let version = app.authority.current_version().await?;
             Ok(json_response(
                 StatusCode::OK,
-                &json!({"ok": true, "serverVersion": version}),
+                &json!({
+                    "ok": true,
+                    "serverVersion": version,
+                    "authorityId": app.authority.authority_id(),
+                }),
             ))
         }
         (&Method::OPTIONS, "/v1/sync" | "/v1/ws") => preflight(req.headers(), app),
@@ -220,8 +224,12 @@ pub(crate) async fn exchange(frame: SyncFrame, app: &App) -> Result<SyncFrame, A
         SyncFrame::Push {
             client_id,
             mutations,
+            authority_id,
         } => Ok(SyncFrame::PushAck {
-            receipt: app.authority.push(client_id, mutations).await?,
+            receipt: app
+                .authority
+                .push(client_id, mutations, authority_id)
+                .await?,
         }),
         SyncFrame::PullRequest {
             since_version,
@@ -316,6 +324,7 @@ mod tests {
         SyncFrame::Push {
             client_id: client.to_owned(),
             mutations,
+            authority_id: None,
         }
     }
 
@@ -363,7 +372,9 @@ mod tests {
                 last_mutation_id: 3,
                 has_more: false,
                 ref records,
-            } if records.len() == 1
+                ref authority_id,
+                compacted_through: 0,
+            } if records.len() == 1 && authority_id == app.authority.authority_id()
         ));
     }
 
@@ -382,6 +393,15 @@ mod tests {
                 "mutation_gap",
             ),
             (pull("c1", 5), StatusCode::CONFLICT, "version_ahead"),
+            (
+                SyncFrame::Push {
+                    client_id: "c1".to_owned(),
+                    mutations: vec![mutation("c1", 1, "elsewhere")],
+                    authority_id: Some("another-authority".to_owned()),
+                },
+                StatusCode::CONFLICT,
+                "authority_mismatch",
+            ),
             (
                 SyncFrame::Pong { sent_at_ms: 1 },
                 StatusCode::BAD_REQUEST,

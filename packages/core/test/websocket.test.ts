@@ -106,12 +106,16 @@ function page(
   lastMutationId: number,
   hasMore = false,
   rows: readonly string[] = [],
+  authorityId = 'auth-1',
+  compactedThrough = 0,
 ): SyncFrame {
   return {
     kind: 'pullDelta',
     serverVersion,
     lastMutationId,
     hasMore,
+    authorityId,
+    compactedThrough,
     records: rows.map((rowId, i) => ({
       serverVersion: serverVersion - rows.length + i + 1,
       table: 't',
@@ -228,12 +232,13 @@ describe('WebSocketSyncClient', () => {
     client.stop();
   });
 
-  it('reconnects after recoverable error frames and gives up on version_ahead', () => {
+  it('reconnects after recoverable errors and rebuilds against a reset authority', () => {
     const engine = new SyncEngine('c1', 7);
     engine.mutate('t', 'a', { v: 1 });
     const client = harness(engine);
     client.start();
     last().open();
+    last().deliver(page(3, 0, false, ['old'], 'auth-1'));
     last().deliver({ kind: 'error', code: 'mutation_gap', message: 'expected 1, received 3' });
     expect(last().closedWith?.code).toBe(4000);
     expect(client.getSnapshot()).toMatchObject({
@@ -242,12 +247,84 @@ describe('WebSocketSyncClient', () => {
     });
 
     vi.advanceTimersByTime(100);
-    last().open();
-    last().deliver({ kind: 'error', code: 'version_ahead', message: 'authority was reset' });
-    expect(client.getSnapshot().connection).toBe('failed');
-    vi.advanceTimersByTime(60_000);
+    const restored = last();
+    restored.open();
+    expect(restored.take()[0]).toEqual({ kind: 'pullRequest', clientId: 'c1', sinceVersion: 3 });
+    restored.deliver({ kind: 'error', code: 'version_ahead', message: 'authority was reset' });
+    // A new session right away (no backoff), subscribed from 0, pushing nothing yet.
+    expect(restored.closedWith?.code).toBe(4001);
+    expect(engine.getStatus().resyncing).toBe('authority');
+    const fresh = last();
+    expect(fresh).not.toBe(restored);
+    fresh.open();
+    expect(fresh.take()).toEqual([{ kind: 'pullRequest', clientId: 'c1', sinceVersion: 0 }]);
     engine.mutate('t', 'b', { v: 2 });
-    expect(sockets).toHaveLength(2);
+    expect(fresh.take()).toEqual([]);
+    // The old base stays visible while the new one is read.
+    expect(engine.queryTable('t').map((r) => r.id)).toEqual(['a', 'b', 'old']);
+
+    // The new authority's watermark for c1 is 7: the queue is renumbered after it and sent.
+    fresh.deliver(page(4, 7, false, ['x'], 'auth-2'));
+    expect(engine.getStatus()).toMatchObject({ resyncing: null, serverVersion: 4 });
+    expect(engine.authorityId).toBe('auth-2');
+    expect(engine.queryTable('t').map((r) => r.id)).toEqual(['a', 'b', 'x']);
+    const push = fresh.take()[0];
+    expect(ids(push)).toEqual([8, 9]);
+    expect(push).toMatchObject({ authorityId: 'auth-2' });
+    expect(client.getSnapshot().connection).toBe('open');
+    client.stop();
+  });
+
+  it('starts over from version 0 when a page reveals a new authority or a passed horizon', () => {
+    const engine = new SyncEngine('c1', 7);
+    const client = harness(engine);
+    client.start();
+    last().open();
+    last().take();
+    last().deliver(page(5, 0, false, ['a', 'b'], 'auth-1'));
+    expect(engine.authorityId).toBe('auth-1');
+
+    // Tombstones up to 7 were purged while this replica sat at 5: rebuild, keep pushing.
+    engine.mutate('t', 'c', { v: 1 });
+    expect(ids(last().take()[0])).toEqual([1]);
+    const behind = last();
+    behind.deliver(page(9, 1, false, ['z'], 'auth-1', 7));
+    expect(behind.closedWith?.code).toBe(4001);
+    expect(engine.getStatus().resyncing).toBe('compacted');
+    const rebuilding = last();
+    rebuilding.open();
+    const opening = rebuilding.take();
+    expect(opening[0]).toEqual({ kind: 'pullRequest', clientId: 'c1', sinceVersion: 0 });
+    expect(ids(opening[1])).toEqual([1]);
+    rebuilding.deliver(page(8, 1, true, ['b'], 'auth-1', 7));
+    expect(engine.queryTable('t').map((r) => r.id)).toEqual(['a', 'b', 'c']);
+    rebuilding.deliver(page(9, 1, false, ['c'], 'auth-1', 7));
+    // `a` was deleted (and its tombstone purged) while away; the swap drops it.
+    expect(engine.queryTable('t').map((r) => r.id)).toEqual(['b', 'c']);
+    expect(engine.getStatus()).toMatchObject({ resyncing: null, pendingCount: 0 });
+
+    // A page from another authority: rebuild against it.
+    rebuilding.deliver(page(9, 0, false, [], 'auth-2'));
+    expect(rebuilding.closedWith?.code).toBe(4001);
+    expect(engine.getStatus().resyncing).toBe('authority');
+    client.stop();
+  });
+
+  it('fails after maxResyncs rebuilds in a row that never complete', () => {
+    const engine = new SyncEngine('c1', 7);
+    const client = harness(engine, { maxResyncs: 2 });
+    client.start();
+    for (let i = 0; i < 3; i += 1) {
+      last().open();
+      last().deliver({ kind: 'error', code: 'authority_mismatch', message: 'nope' });
+    }
+    expect(client.getSnapshot()).toMatchObject({
+      connection: 'failed',
+      lastError: { code: 'resync_loop' },
+    });
+    expect(sockets).toHaveLength(3);
+    vi.advanceTimersByTime(60_000);
+    expect(sockets).toHaveLength(3);
     client.stop();
   });
 

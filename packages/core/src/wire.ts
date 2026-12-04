@@ -29,6 +29,12 @@ export type SyncFrame =
       readonly kind: 'push';
       readonly clientId: string;
       readonly mutations: readonly PendingMutation[];
+      /**
+       * Authority the replica's base and mutation ids belong to (from its last `pullDelta`);
+       * `null` before the first pull. Another authority rejects the push with
+       * `authority_mismatch` before touching storage.
+       */
+      readonly authorityId: string | null;
     }
   | { readonly kind: 'pushAck'; readonly receipt: PushReceipt }
   | { readonly kind: 'pullRequest'; readonly sinceVersion: number; readonly clientId: string }
@@ -39,6 +45,10 @@ export type SyncFrame =
       readonly records: readonly AuthoritativeDelta[];
       /** More pages follow; keep pulling from `serverVersion` (see `docs/design.md` §6). */
       readonly hasMore: boolean;
+      /** Identity of the authority database; a change means the replica must resynchronize. */
+      readonly authorityId: string;
+      /** Tombstones at or below this version may have been purged (`docs/design.md` §5). */
+      readonly compactedThrough: number;
     }
   | { readonly kind: 'presence'; readonly state: PresenceState }
   | { readonly kind: 'ping'; readonly sentAtMs: number }
@@ -205,6 +215,15 @@ function parseDelta(value: unknown, path: string): AuthoritativeDelta {
   };
 }
 
+function nullableStr(obj: Json, key: string, path: string): string | null {
+  const value = obj[key];
+  if (value === null || value === undefined) return null;
+  if (typeof value !== 'string') {
+    throw new FrameDecodeError(`${path}.${key} must be a string or null`);
+  }
+  return value;
+}
+
 function parseFrame(value: unknown): SyncFrame {
   const obj = expectObject(value, 'frame');
   const kind = obj['kind'];
@@ -216,6 +235,7 @@ function parseFrame(value: unknown): SyncFrame {
         mutations: array(obj, 'mutations', 'frame').map((m, i) =>
           parseMutation(m, `frame.mutations[${i}]`),
         ),
+        authorityId: nullableStr(obj, 'authorityId', 'frame'),
       };
     case 'pushAck': {
       const receipt = expectObject(obj['receipt'], 'frame.receipt');
@@ -242,6 +262,8 @@ function parseFrame(value: unknown): SyncFrame {
         lastMutationId: uint(obj, 'lastMutationId', 'frame'),
         records: array(obj, 'records', 'frame').map((r, i) => parseDelta(r, `frame.records[${i}]`)),
         hasMore: bool(obj, 'hasMore', 'frame'),
+        authorityId: str(obj, 'authorityId', 'frame'),
+        compactedThrough: uint(obj, 'compactedThrough', 'frame'),
       };
     case 'presence': {
       const state = expectObject(obj['state'], 'frame.state');

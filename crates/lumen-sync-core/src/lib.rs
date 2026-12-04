@@ -11,9 +11,9 @@ pub const FRAME_MAGIC: [u8; 2] = *b"LS";
 pub const FRAME_VERSION: u8 = 1;
 pub const FRAME_HEADER_LEN: usize = 8;
 
-/// `PRAGMA user_version` written by [`SqliteAuthorityEngine`]. Databases carrying any other
-/// version are refused instead of being reinterpreted.
-pub const SCHEMA_VERSION: i64 = 1;
+/// `PRAGMA user_version` written by [`SqliteAuthorityEngine`]. Schema 1 databases are migrated in
+/// place; any other version is refused instead of being reinterpreted.
+pub const SCHEMA_VERSION: i64 = 2;
 
 #[derive(Debug, Error)]
 pub enum SyncError {
@@ -46,6 +46,10 @@ pub enum SyncError {
         since_version: u64,
         server_version: u64,
     },
+    #[error(
+        "push addressed to authority `{expected}`, but this is authority `{actual}`; the replica must resynchronize"
+    )]
+    AuthorityMismatch { expected: String, actual: String },
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("json error: {0}")]
@@ -65,6 +69,7 @@ impl SyncError {
             Self::UnsupportedSchema { .. } => "unsupported_schema",
             Self::LimitExceeded(_) => "limit_exceeded",
             Self::VersionAhead { .. } => "version_ahead",
+            Self::AuthorityMismatch { .. } => "authority_mismatch",
             Self::Sqlite(_) => "storage",
             Self::Json(_) => "invalid_json",
         }
@@ -227,6 +232,10 @@ pub enum SyncFrame {
     Push {
         client_id: String,
         mutations: Vec<MutationEnvelope>,
+        /// The authority the replica's base state and mutation ids belong to, as reported by its
+        /// last `PullDelta`; `None` before the replica has pulled. A push addressed to another
+        /// authority is rejected with [`SyncError::AuthorityMismatch`] before touching storage.
+        authority_id: Option<String>,
     },
     PushAck {
         receipt: PushReceipt,
@@ -243,6 +252,10 @@ pub enum SyncFrame {
         last_mutation_id: u64,
         records: Vec<DeltaRecord>,
         has_more: bool,
+        /// Identity of the authority database; a replica that sees it change must resynchronize.
+        authority_id: String,
+        /// Every tombstone at or below this version may have been purged (`docs/design.md` §5).
+        compacted_through: u64,
     },
     Presence {
         state: PresenceState,
@@ -343,6 +356,19 @@ struct RowState {
 }
 
 impl RowState {
+    /// State of a row the authority holds no record of. Once tombstones were purged, an absent
+    /// row may be one of them, so it behaves as deleted at the purge floor: writes older than
+    /// every purged tombstone cannot resurrect it.
+    fn absent(purge_floor: Option<&Hlc>) -> Self {
+        Self {
+            data: Map::new(),
+            clocks: RowClocks {
+                tombstone: purge_floor.cloned(),
+                ..RowClocks::default()
+            },
+        }
+    }
+
     fn is_deleted(&self) -> bool {
         match (&self.clocks.tombstone, &self.clocks.upserted) {
             (None, _) => false,
@@ -525,6 +551,9 @@ pub struct PullPage {
     pub last_mutation_id: u64,
     pub records: Vec<DeltaRecord>,
     pub has_more: bool,
+    pub authority_id: String,
+    /// Tombstones at or below this version may have been purged.
+    pub compacted_through: u64,
 }
 
 impl From<PullPage> for SyncFrame {
@@ -534,8 +563,21 @@ impl From<PullPage> for SyncFrame {
             last_mutation_id: page.last_mutation_id,
             records: page.records,
             has_more: page.has_more,
+            authority_id: page.authority_id,
+            compacted_through: page.compacted_through,
         }
     }
+}
+
+/// Outcome of [`SqliteAuthorityEngine::compact_tombstones`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Compaction {
+    /// Tombstones deleted by this call.
+    pub purged: u64,
+    /// Highest version whose tombstones may be gone; replicas behind it resynchronize.
+    pub compacted_through: u64,
+    /// Newest clock of any purged tombstone; absent rows count as deleted at this clock.
+    pub purge_floor: Option<Hlc>,
 }
 
 pub struct SqliteAuthorityEngine {
@@ -543,6 +585,7 @@ pub struct SqliteAuthorityEngine {
     clock: Hlc,
     max_drift_ms: u64,
     limits: PushLimits,
+    authority_id: String,
 }
 
 impl SqliteAuthorityEngine {
@@ -564,11 +607,123 @@ impl SqliteAuthorityEngine {
         max_drift_ms: u64,
     ) -> Result<Self, SyncError> {
         init_schema(&mut conn)?;
+        let authority_id =
+            conn.query_row("SELECT authority_id FROM sync_meta WHERE id = 1", [], |r| {
+                r.get(0)
+            })?;
         Ok(Self {
             conn,
             clock: Hlc::new(0, 0, node_id),
             max_drift_ms,
             limits: PushLimits::default(),
+            authority_id,
+        })
+    }
+
+    /// Random identity generated when the database was created. It survives restarts and
+    /// migrations; a new database, even at the same path, gets a new one, which tells replicas
+    /// that their base state and mutation ids no longer apply.
+    pub fn authority_id(&self) -> &str {
+        &self.authority_id
+    }
+
+    /// Gives this database a new random identity and returns it. Run it once after restoring a
+    /// backup: replicas that synced with the newer history then rebuild their base and resend
+    /// their queues instead of continuing from versions and mutation ids this copy never saw.
+    pub fn rotate_authority_id(&mut self) -> Result<&str, SyncError> {
+        let id: String = self.conn.query_row(
+            "UPDATE sync_meta SET authority_id = lower(hex(randomblob(16))) WHERE id = 1
+             RETURNING authority_id",
+            [],
+            |r| r.get(0),
+        )?;
+        self.authority_id = id;
+        Ok(&self.authority_id)
+    }
+
+    /// Rejects a push addressed to another authority (see [`SyncFrame::Push`]). `None` (a replica
+    /// that never pulled) is accepted.
+    pub fn verify_authority(&self, expected: Option<&str>) -> Result<(), SyncError> {
+        match expected {
+            Some(expected) if expected != self.authority_id => Err(SyncError::AuthorityMismatch {
+                expected: expected.to_owned(),
+                actual: self.authority_id.clone(),
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    /// Highest version whose tombstones may have been purged.
+    pub fn compacted_through(&self) -> Result<u64, SyncError> {
+        let v: i64 = self.conn.query_row(
+            "SELECT compacted_through FROM sync_meta WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(v as u64)
+    }
+
+    /// Deletes tombstones committed before `committed_before_ms` and raises the compaction
+    /// horizon and purge floor to cover them, in one transaction.
+    ///
+    /// Two rules keep this safe (see `docs/design.md` §5): replicas whose version is behind the
+    /// horizon may have missed a purged delete, so they rebuild their base from version 0; and an
+    /// absent row counts as deleted at the purge floor, so a write older than every purged
+    /// tombstone cannot resurrect a row it deleted. Live rows and `server_version` never change.
+    pub fn compact_tombstones(
+        &mut self,
+        committed_before_ms: u64,
+    ) -> Result<Compaction, SyncError> {
+        let tx = self.conn.transaction()?;
+        let cutoff = i64::try_from(committed_before_ms).unwrap_or(i64::MAX);
+        let (mut horizon, mut floor) = read_compaction(&tx)?;
+        let mut purged = 0_u64;
+        {
+            let mut stmt = tx.prepare(
+                "SELECT table_name, row_id, server_version, clocks_json FROM sync_rows
+                 WHERE deleted = 1 AND committed_ms < ?1",
+            )?;
+            let rows = stmt.query_map(params![cutoff], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)? as u64,
+                    r.get::<_, String>(3)?,
+                ))
+            })?;
+            for row in rows {
+                let (table, row_id, version, clocks_json) = row?;
+                let state = RowState {
+                    data: Map::new(),
+                    clocks: parse_stored(&table, &row_id, &clocks_json)?,
+                };
+                if let Some(hlc) = state.row_hlc()
+                    && floor.as_ref().is_none_or(|f| hlc > f)
+                {
+                    floor = Some(hlc.clone());
+                }
+                horizon = horizon.max(version);
+                purged += 1;
+            }
+        }
+        if purged > 0 {
+            tx.execute(
+                "DELETE FROM sync_rows WHERE deleted = 1 AND committed_ms < ?1",
+                params![cutoff],
+            )?;
+            tx.execute(
+                "UPDATE sync_meta SET compacted_through = ?1, purge_floor_json = ?2 WHERE id = 1",
+                params![
+                    horizon as i64,
+                    floor.as_ref().map(serde_json::to_string).transpose()?
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(Compaction {
+            purged,
+            compacted_through: horizon,
+            purge_floor: floor,
         })
     }
 
@@ -629,6 +784,7 @@ impl SqliteAuthorityEngine {
         let tx = self.conn.transaction()?;
         let initial_watermark = read_watermark(&tx, client_id)?;
         let initial_version = read_version(&tx)?;
+        let (_, purge_floor) = read_compaction(&tx)?;
         let mut last_seen = initial_watermark;
         let mut server_version = initial_version;
         let mut clock = self.clock.clone();
@@ -649,7 +805,8 @@ impl SqliteAuthorityEngine {
             }
             clock = clock.observe_remote(&m.hlc, physical_now_ms, self.max_drift_ms)?;
 
-            let mut row = read_row(&tx, &m.table, &m.row_id)?.unwrap_or_default();
+            let mut row = read_row(&tx, &m.table, &m.row_id)?
+                .unwrap_or_else(|| RowState::absent(purge_floor.as_ref()));
             let changed = match &m.patch {
                 None => row.apply_delete(&m.hlc),
                 Some(Value::Object(fields)) => row.apply_upsert(fields, &m.hlc),
@@ -662,7 +819,14 @@ impl SqliteAuthorityEngine {
             };
             if changed {
                 server_version += 1;
-                write_row(&tx, &m.table, &m.row_id, server_version, &row)?;
+                write_row(
+                    &tx,
+                    &m.table,
+                    &m.row_id,
+                    server_version,
+                    physical_now_ms,
+                    &row,
+                )?;
             }
 
             last_seen = m.mutation_id;
@@ -719,6 +883,7 @@ impl SqliteAuthorityEngine {
             });
         }
         let last_mutation_id = read_watermark(&tx, client_id)?;
+        let (compacted_through, _) = read_compaction(&tx)?;
         let limit = limit.max(1);
         let mut records = read_records(&tx, since_version, Some(limit + 1))?;
         let has_more = records.len() > limit;
@@ -733,6 +898,8 @@ impl SqliteAuthorityEngine {
             last_mutation_id,
             records,
             has_more,
+            authority_id: self.authority_id.clone(),
+            compacted_through,
         })
     }
 }
@@ -787,12 +954,60 @@ fn read_records(
     Ok(out)
 }
 
+/// Schema 2 layout. `committed_ms` and the partial tombstone index serve
+/// [`SqliteAuthorityEngine::compact_tombstones`].
+const CREATE_SCHEMA: &str = "
+    CREATE TABLE sync_meta (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        server_version INTEGER NOT NULL,
+        authority_id TEXT NOT NULL,
+        compacted_through INTEGER NOT NULL DEFAULT 0,
+        purge_floor_json TEXT
+    );
+    INSERT INTO sync_meta (id, server_version, authority_id)
+        VALUES (1, 0, lower(hex(randomblob(16))));
+
+    CREATE TABLE client_watermarks (
+        client_id TEXT PRIMARY KEY,
+        last_mutation_id INTEGER NOT NULL
+    );
+
+    CREATE TABLE sync_rows (
+        table_name TEXT NOT NULL,
+        row_id TEXT NOT NULL,
+        server_version INTEGER NOT NULL,
+        deleted INTEGER NOT NULL,
+        data_json TEXT NOT NULL,
+        clocks_json TEXT NOT NULL,
+        committed_ms INTEGER NOT NULL,
+        PRIMARY KEY (table_name, row_id)
+    );
+
+    CREATE INDEX idx_sync_rows_version ON sync_rows(server_version);
+    CREATE INDEX idx_sync_rows_tombstones ON sync_rows(committed_ms) WHERE deleted = 1;";
+
+/// Schema 1 → 2: adds the authority identity, compaction state, and commit times. Rows that
+/// predate the migration count as committed at migration time, so tombstone retention starts
+/// counting from the upgrade rather than purging them at the first compaction.
+const MIGRATE_1_TO_2: &str = "
+    ALTER TABLE sync_meta ADD COLUMN authority_id TEXT NOT NULL DEFAULT '';
+    UPDATE sync_meta SET authority_id = lower(hex(randomblob(16)));
+    ALTER TABLE sync_meta ADD COLUMN compacted_through INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE sync_meta ADD COLUMN purge_floor_json TEXT;
+    ALTER TABLE sync_rows ADD COLUMN committed_ms INTEGER NOT NULL DEFAULT 0;
+    UPDATE sync_rows SET committed_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER);
+    CREATE INDEX idx_sync_rows_tombstones ON sync_rows(committed_ms) WHERE deleted = 1;";
+
 fn init_schema(conn: &mut Connection) -> Result<(), SyncError> {
     conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
     let tx = conn.transaction()?;
     let found: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
     match found {
         SCHEMA_VERSION => {}
+        1 => {
+            tx.execute_batch(MIGRATE_1_TO_2)?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
         0 => {
             let has_tables: bool = tx.query_row(
                 "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name IN
@@ -808,30 +1023,7 @@ fn init_schema(conn: &mut Connection) -> Result<(), SyncError> {
                     expected: SCHEMA_VERSION,
                 });
             }
-            tx.execute_batch(
-                "CREATE TABLE sync_meta (
-                     id INTEGER PRIMARY KEY CHECK (id = 1),
-                     server_version INTEGER NOT NULL
-                 );
-                 INSERT INTO sync_meta (id, server_version) VALUES (1, 0);
-
-                 CREATE TABLE client_watermarks (
-                     client_id TEXT PRIMARY KEY,
-                     last_mutation_id INTEGER NOT NULL
-                 );
-
-                 CREATE TABLE sync_rows (
-                     table_name TEXT NOT NULL,
-                     row_id TEXT NOT NULL,
-                     server_version INTEGER NOT NULL,
-                     deleted INTEGER NOT NULL,
-                     data_json TEXT NOT NULL,
-                     clocks_json TEXT NOT NULL,
-                     PRIMARY KEY (table_name, row_id)
-                 );
-
-                 CREATE INDEX idx_sync_rows_version ON sync_rows(server_version);",
-            )?;
+            tx.execute_batch(CREATE_SCHEMA)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         _ => {
@@ -875,6 +1067,19 @@ fn read_version(tx: &Transaction<'_>) -> Result<u64, SyncError> {
     Ok(v as u64)
 }
 
+/// `(compacted_through, purge_floor)`.
+fn read_compaction(tx: &Transaction<'_>) -> Result<(u64, Option<Hlc>), SyncError> {
+    let (horizon, floor_json): (i64, Option<String>) = tx.query_row(
+        "SELECT compacted_through, purge_floor_json FROM sync_meta WHERE id = 1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let floor = floor_json
+        .map(|json| parse_stored("sync_meta", "purge_floor", &json))
+        .transpose()?;
+    Ok((horizon as u64, floor))
+}
+
 fn read_row(
     tx: &Transaction<'_>,
     table: &str,
@@ -906,16 +1111,19 @@ fn write_row(
     table: &str,
     row_id: &str,
     server_version: u64,
+    committed_ms: u64,
     row: &RowState,
 ) -> Result<(), SyncError> {
     tx.execute(
-        "INSERT INTO sync_rows (table_name, row_id, server_version, deleted, data_json, clocks_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        "INSERT INTO sync_rows
+             (table_name, row_id, server_version, deleted, data_json, clocks_json, committed_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(table_name, row_id) DO UPDATE SET
              server_version = excluded.server_version,
              deleted = excluded.deleted,
              data_json = excluded.data_json,
-             clocks_json = excluded.clocks_json",
+             clocks_json = excluded.clocks_json,
+             committed_ms = excluded.committed_ms",
         params![
             table,
             row_id,
@@ -923,6 +1131,7 @@ fn write_row(
             i64::from(row.is_deleted()),
             serde_json::to_string(&row.data)?,
             serde_json::to_string(&row.clocks)?,
+            i64::try_from(committed_ms).unwrap_or(i64::MAX),
         ],
     )?;
     Ok(())
@@ -1036,6 +1245,7 @@ mod tests {
                 Hlc::new(5, 1, 9),
                 Some(json!({"done": true})),
             )],
+            authority_id: None,
         };
         let value = serde_json::to_value(&frame).expect("json");
         assert_eq!(
@@ -1050,7 +1260,8 @@ mod tests {
                     "rowId": "t-1",
                     "hlc": {"wallMs": 5, "logical": 1, "nodeId": 9},
                     "patch": {"done": true}
-                }]
+                }],
+                "authorityId": null
             })
         );
         let pull = serde_json::to_value(SyncFrame::PullDelta {
@@ -1058,11 +1269,16 @@ mod tests {
             last_mutation_id: 2,
             records: vec![],
             has_more: false,
+            authority_id: "a1".to_owned(),
+            compacted_through: 1,
         })
         .expect("json");
         assert_eq!(
             pull,
-            json!({"kind": "pullDelta", "serverVersion": 3, "lastMutationId": 2, "records": [], "hasMore": false})
+            json!({
+                "kind": "pullDelta", "serverVersion": 3, "lastMutationId": 2, "records": [],
+                "hasMore": false, "authorityId": "a1", "compactedThrough": 1
+            })
         );
     }
 
@@ -1509,6 +1725,8 @@ mod tests {
                 last_mutation_id: 8,
                 records: vec![],
                 has_more: false,
+                authority_id: engine.authority_id().to_owned(),
+                compacted_through: 0,
             }
         );
         let exact = engine.pull("c1", 5, 3).expect("exact fit");
@@ -1731,5 +1949,232 @@ mod tests {
             SqliteAuthorityEngine::open(&future, 1, 60_000),
             Err(SyncError::UnsupportedSchema { found: 99, .. })
         ));
+    }
+
+    fn tombstone_count(engine: &SqliteAuthorityEngine) -> i64 {
+        count(engine, "SELECT COUNT(*) FROM sync_rows WHERE deleted = 1")
+    }
+
+    #[test]
+    fn authority_identity_survives_reopen_and_guards_pushes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("authority.db");
+        let id = SqliteAuthorityEngine::open(&path, 1, 60_000)
+            .expect("open")
+            .authority_id()
+            .to_owned();
+        assert_eq!(id.len(), 32);
+        let reopened = SqliteAuthorityEngine::open(&path, 1, 60_000).expect("reopen");
+        assert_eq!(reopened.authority_id(), id);
+        let other =
+            SqliteAuthorityEngine::open(dir.path().join("other.db"), 1, 60_000).expect("other");
+        assert_ne!(
+            other.authority_id(),
+            id,
+            "every database gets its own identity"
+        );
+
+        assert!(reopened.verify_authority(None).is_ok());
+        assert!(reopened.verify_authority(Some(&id)).is_ok());
+        let err = reopened
+            .verify_authority(Some(other.authority_id()))
+            .expect_err("foreign authority");
+        assert_eq!(err.code(), "authority_mismatch");
+
+        let page = reopened.pull("c1", 0, 10).expect("pull");
+        assert_eq!(
+            (page.authority_id.as_str(), page.compacted_through),
+            (id.as_str(), 0)
+        );
+
+        // A restored backup takes a new identity, which also survives reopening.
+        drop(reopened);
+        let mut restored = SqliteAuthorityEngine::open(&path, 1, 60_000).expect("restored");
+        let rotated = restored.rotate_authority_id().expect("rotate").to_owned();
+        assert_ne!(rotated, id);
+        assert_eq!(rotated.len(), 32);
+        assert_eq!(
+            restored
+                .verify_authority(Some(&id))
+                .expect_err("old identity")
+                .code(),
+            "authority_mismatch"
+        );
+        drop(restored);
+        let again = SqliteAuthorityEngine::open(&path, 1, 60_000).expect("reopen rotated");
+        assert_eq!(again.authority_id(), rotated);
+    }
+
+    #[test]
+    fn schema_one_databases_migrate_in_place() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("v1.db");
+        {
+            let conn = Connection::open(&path).expect("v1");
+            conn.execute_batch(
+                "CREATE TABLE sync_meta (id INTEGER PRIMARY KEY CHECK (id = 1),
+                     server_version INTEGER NOT NULL);
+                 INSERT INTO sync_meta (id, server_version) VALUES (1, 2);
+                 CREATE TABLE client_watermarks (client_id TEXT PRIMARY KEY,
+                     last_mutation_id INTEGER NOT NULL);
+                 INSERT INTO client_watermarks VALUES ('a', 2);
+                 CREATE TABLE sync_rows (table_name TEXT NOT NULL, row_id TEXT NOT NULL,
+                     server_version INTEGER NOT NULL, deleted INTEGER NOT NULL,
+                     data_json TEXT NOT NULL, clocks_json TEXT NOT NULL,
+                     PRIMARY KEY (table_name, row_id));
+                 CREATE INDEX idx_sync_rows_version ON sync_rows(server_version);
+                 INSERT INTO sync_rows VALUES ('tasks', 'live', 1, 0, '{\"x\":1}',
+                     '{\"fields\":{\"x\":{\"wallMs\":5,\"logical\":0,\"nodeId\":1}},\"upserted\":{\"wallMs\":5,\"logical\":0,\"nodeId\":1}}');
+                 INSERT INTO sync_rows VALUES ('tasks', 'gone', 2, 1, '{}',
+                     '{\"tombstone\":{\"wallMs\":6,\"logical\":0,\"nodeId\":1}}');
+                 PRAGMA user_version = 1;",
+            )
+            .expect("v1 schema");
+        }
+        let mut engine = SqliteAuthorityEngine::open(&path, 1, 60_000).expect("migrate");
+        assert_eq!(engine.authority_id().len(), 32);
+        assert_eq!(engine.current_version().expect("version"), 2);
+        assert_eq!(engine.client_watermark("a").expect("mark"), 2);
+        assert_eq!(row_of(&engine, "live").expect("live").data, json!({"x": 1}));
+        assert!(row_of(&engine, "gone").expect("tombstone").deleted);
+        let user_version: i64 = engine
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .expect("user_version");
+        assert_eq!(user_version, SCHEMA_VERSION);
+
+        // Migrated rows count as committed at migration time, not at the epoch.
+        let purged = engine.compact_tombstones(NOW).expect("compact");
+        assert_eq!(purged.purged, 0);
+        let id = engine.authority_id().to_owned();
+        drop(engine);
+        let reopened = SqliteAuthorityEngine::open(&path, 1, 60_000).expect("reopen");
+        assert_eq!(reopened.authority_id(), id, "migration runs once");
+    }
+
+    #[test]
+    fn compaction_purges_old_tombstones_behind_a_horizon_and_floor() {
+        let mut engine = engine();
+        let upsert = |id: u64, row: &str, wall: u64| {
+            mutation("c1", id, row, Hlc::new(wall, 0, 2), Some(json!({"v": id})))
+        };
+        let delete =
+            |id: u64, row: &str, wall: u64| mutation("c1", id, row, Hlc::new(wall, 0, 2), None);
+        // Committed at t=1000: rows a, b, c; a and b deleted.
+        engine
+            .apply_push(
+                "c1",
+                &[
+                    upsert(1, "a", 900),
+                    upsert(2, "b", 900),
+                    upsert(3, "c", 900),
+                ],
+                1_000,
+            )
+            .expect("seed");
+        engine
+            .apply_push("c1", &[delete(4, "a", 950), delete(5, "b", 960)], 1_000)
+            .expect("old deletes");
+        // Committed at t=5000: row d created and deleted.
+        engine
+            .apply_push("c1", &[upsert(6, "d", 4_900), delete(7, "d", 4_950)], 5_000)
+            .expect("recent delete");
+        assert_eq!(engine.current_version().expect("version"), 7);
+        assert_eq!(tombstone_count(&engine), 3);
+
+        let compaction = engine.compact_tombstones(2_000).expect("compact");
+        assert_eq!(
+            compaction,
+            Compaction {
+                purged: 2,
+                compacted_through: 5,
+                purge_floor: Some(Hlc::new(960, 0, 2)),
+            }
+        );
+        assert_eq!(tombstone_count(&engine), 1, "the recent tombstone stays");
+        assert!(row_of(&engine, "a").is_none());
+        assert_eq!(row_of(&engine, "c").expect("live").data, json!({"v": 3}));
+        assert_eq!(
+            engine.current_version().expect("version"),
+            7,
+            "versions never move"
+        );
+        assert_eq!(engine.compacted_through().expect("horizon"), 5);
+        let page = engine.pull("c2", 0, 10).expect("full pull");
+        assert_eq!(page.compacted_through, 5);
+        assert_eq!(
+            page.records
+                .iter()
+                .map(|r| r.row_id.as_str())
+                .collect::<Vec<_>>(),
+            ["c", "d"]
+        );
+
+        // A write older than the floor to a purged (or never seen) row is a write the delete
+        // already beat: it changes nothing, not even the version.
+        let stale = engine
+            .apply_push(
+                "c2",
+                &[mutation(
+                    "c2",
+                    1,
+                    "a",
+                    Hlc::new(955, 0, 3),
+                    Some(json!({"v": 0})),
+                )],
+                6_000,
+            )
+            .expect("stale write");
+        assert_eq!((stale.applied_count, stale.server_version), (1, 7));
+        assert!(row_of(&engine, "a").is_none(), "purged row stays deleted");
+        let stale_new = engine
+            .apply_push(
+                "c2",
+                &[mutation(
+                    "c2",
+                    2,
+                    "z",
+                    Hlc::new(100, 0, 3),
+                    Some(json!({"v": 0})),
+                )],
+                6_000,
+            )
+            .expect("stale creation");
+        assert_eq!(stale_new.server_version, 7);
+        assert!(row_of(&engine, "z").is_none());
+
+        // A write newer than the floor recreates the row as usual.
+        let fresh = engine
+            .apply_push(
+                "c2",
+                &[mutation(
+                    "c2",
+                    3,
+                    "a",
+                    Hlc::new(5_500, 0, 3),
+                    Some(json!({"v": 9})),
+                )],
+                6_000,
+            )
+            .expect("fresh write");
+        assert_eq!(fresh.server_version, 8);
+        let recreated = row_of(&engine, "a").expect("recreated");
+        assert_eq!(
+            (recreated.deleted, recreated.data),
+            (false, json!({"v": 9}))
+        );
+
+        // Compacting again moves the horizon forward and never lowers the floor.
+        let again = engine.compact_tombstones(10_000).expect("compact again");
+        assert_eq!(
+            again,
+            Compaction {
+                purged: 1,
+                compacted_through: 7,
+                purge_floor: Some(Hlc::new(4_950, 0, 2)),
+            }
+        );
+        let idle = engine.compact_tombstones(10_000).expect("nothing left");
+        assert_eq!((idle.purged, idle.compacted_through), (0, 7));
     }
 }

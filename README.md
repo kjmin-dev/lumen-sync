@@ -17,6 +17,7 @@ Lumen Sync gives web and native clients instant optimistic writes, offline mutat
 | `crates/lumen-sync-core`   | Rust 1.100, SQLite WAL                             | Bounded `Hlc`, `LS` binary wire codec, and `SqliteAuthorityEngine` with per-client idempotency watermarks         |
 | `crates/lumen-sync-server` | Rust 1.100, Hyper, Tokio                           | Standalone sync server (`lumen-sync-server`): `POST /v1/sync`, the `GET /v1/ws` live session, and `/healthz`      |
 | `packages/core`            | TypeScript 7.1 (`tsrs`)                            | `@lumen-sync/core` optimistic `SyncEngine`, rebase projection, `PresenceRoom`, HTTP and WebSocket transports      |
+| `packages/opfs`            | SQLite WASM, OPFS, Web Workers                     | `@lumen-sync/opfs` browser persistence: replicas and their offline queues survive tab closes and reloads          |
 | `packages/react`           | React 19, TypeScript 7.1                           | `@lumen-sync/react` bindings (`SyncProvider`, `useQuery`, `useMutate`, `useSyncStatus`, `useConnection`)          |
 | `apps/console`             | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core` | Split-screen chaos playground demonstrating network partition, concurrent offline edits, and authoritative rebase |
 
@@ -53,7 +54,7 @@ pnpm dev:console
 ```ts
 import { HttpSyncTransport, SyncEngine, syncOnce } from '@lumen-sync/core';
 
-// Until replica persistence lands, use a fresh client id per engine instance.
+// An in-memory engine needs a fresh client id per instance (see "Persistence" below).
 const engine = new SyncEngine(`client-${crypto.randomUUID()}`, 101);
 engine.mutate('issues', 'iss-1', { title: 'Offline write', done: false });
 
@@ -72,6 +73,29 @@ live.start();
 live.sendPresence({ room: 'board-1', cursorX: 120, cursorY: 48, selectionId: 'iss-1' });
 live.activePeers(); // other replicas in 'board-1'
 ```
+
+## Persistence
+
+In the browser, `@lumen-sync/opfs` keeps a replica in SQLite on the Origin Private File System. A dedicated worker does the writing. On reopen, the replica comes back with its client id, base rows, pending queue, and clock, before any network round trip. Writes are pushed only after they are durable, and one replica is open in one tab at a time.
+
+```ts
+import { WebSocketSyncClient } from '@lumen-sync/core';
+import { openOpfsReplica } from '@lumen-sync/opfs';
+
+const replica = await openOpfsReplica('issues'); // hydrated from OPFS, or created
+replica.engine.mutate('issues', 'iss-2', { title: 'Survives a closed tab' });
+new WebSocketSyncClient(replica.engine, { url: 'wss://sync.example/v1/ws' }).start();
+```
+
+Bundlers must not pre-bundle `@sqlite.org/sqlite-wasm`. With Vite, add `optimizeDeps: { exclude: ['@sqlite.org/sqlite-wasm'] }` and `worker: { format: 'es' }`.
+
+With durable replicas, the server can purge old delete tombstones. Replicas that were offline past the purge rebuild their base automatically:
+
+```sh
+cargo run -p lumen-sync-server -- --db lumen-sync.db --tombstone-retention-ms 2592000000  # 30 days
+```
+
+After restoring the database from a backup, start the server once with `--rotate-authority-id`. Replicas that saw the newer history then rebuild and resend their queues ([details](docs/design.md#resync)).
 
 ## License
 

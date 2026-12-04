@@ -44,19 +44,21 @@ Every frame begins with an 8-byte header:
 
 `fixtures/wire/*.hex` holds byte-exact frames; `crates/lumen-sync-core/tests/wire_fixtures.rs` and `packages/core/test/wire.test.ts` both encode and decode them, so a wire change fails CI in whichever language did not follow. Regenerate them after an intentional change with `LUMEN_SYNC_BLESS=1 cargo test -p lumen-sync-core --test wire_fixtures`.
 
-| Frame         | Payload fields                                                                                                   |
-| ------------- | ---------------------------------------------------------------------------------------------------------------- |
-| `push`        | `clientId`, `mutations[]` of `{clientId, mutationId, table, rowId, hlc, patch}`                                  |
-| `pushAck`     | `receipt: {serverVersion, lastMutationId, appliedCount, deduplicatedCount}`                                      |
-| `pullRequest` | `sinceVersion`, `clientId`                                                                                       |
-| `pullDelta`   | `serverVersion`, `lastMutationId`, `records[]` of `{serverVersion, table, rowId, hlc, deleted, data}`, `hasMore` |
-| `presence`    | `state: {room, clientId, cursorX, cursorY, selectionId}`                                                         |
-| `ping`/`pong` | `sentAtMs`                                                                                                       |
-| `error`       | `code`, `message` (streaming transports only; same codes as the HTTP binding)                                    |
+| Frame         | Payload fields                                                                                                                                      |
+| ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `push`        | `clientId`, `mutations[]` of `{clientId, mutationId, table, rowId, hlc, patch}`, `authorityId` (string or `null`)                                   |
+| `pushAck`     | `receipt: {serverVersion, lastMutationId, appliedCount, deduplicatedCount}`                                                                         |
+| `pullRequest` | `sinceVersion`, `clientId`                                                                                                                          |
+| `pullDelta`   | `serverVersion`, `lastMutationId`, `records[]` of `{serverVersion, table, rowId, hlc, deleted, data}`, `hasMore`, `authorityId`, `compactedThrough` |
+| `presence`    | `state: {room, clientId, cursorX, cursorY, selectionId}`                                                                                            |
+| `ping`/`pong` | `sentAtMs`                                                                                                                                          |
+| `error`       | `code`, `message` (streaming transports only; same codes as the HTTP binding)                                                                       |
 
 `hlc` is `{wallMs, logical, nodeId}`. `patch` is `null` (delete) or an object whose values are strings, numbers, booleans, or `null`. A `pullDelta` record carries the full visible row (`{}` when `deleted`) and the newest clock that changed it.
 
-**Pull pages.** A `pullDelta` holds at most `--max-pull-records` records (default 1,000) in ascending `serverVersion`. When `hasMore` is set, `serverVersion` is the last record's version and the replica pulls again from it; otherwise it is the authority's current version. Every stored row holds a distinct `serverVersion` (a changed row takes the next version and overwrites its old one), so a page boundary never splits a version. `lastMutationId` is only meaningful on the last page (see §6). A `pullRequest` whose `sinceVersion` is ahead of the authority is rejected with `version_ahead`: the replica belongs to a different or reset authority.
+**Pull pages.** A `pullDelta` holds at most `--max-pull-records` records (default 1,000) in ascending `serverVersion`. When `hasMore` is set, `serverVersion` is the last record's version and the replica pulls again from it; otherwise it is the authority's current version. Every stored row holds a distinct `serverVersion` (a changed row takes the next version and overwrites its old one), so a page boundary never splits a version. `lastMutationId` is only meaningful on the last page (see §6). A `pullRequest` whose `sinceVersion` is ahead of the authority is rejected with `version_ahead`: the replica's cursor belongs to a different or restored authority (§6).
+
+**Authority identity and compaction horizon.** Every `pullDelta` carries the authority's `authorityId`, 32 random hex characters generated with the database. The id survives restarts and migrations and is also reported by `/healthz`. A new database gets a new id, even at the same path, and `--rotate-authority-id` assigns one after a backup restore. Pages also carry `compactedThrough`: the highest `serverVersion` whose tombstone was purged (0 if none; §5). A `push` names the authority its mutation ids were numbered against (`null` for a replica that has never pulled). The authority rejects a mismatch with `authority_mismatch` before touching storage.
 
 ### HTTP binding
 
@@ -70,7 +72,7 @@ Every frame begins with an 8-byte header:
 | 404    | `not_found`                                                                                                     |
 | 405    | `method_not_allowed`                                                                                            |
 | 408    | `body_timeout`                                                                                                  |
-| 409    | `version_ahead`                                                                                                 |
+| 409    | `version_ahead`, `authority_mismatch`                                                                           |
 | 413    | `payload_too_large` (body), `limit_exceeded` (push or presence limits)                                          |
 | 415    | `unsupported_media_type`                                                                                        |
 | 422    | `invalid_push`, `mutation_gap`, `clock_drift_exceeded`, `logical_overflow`, `invalid_presence`, `session_bound` |
@@ -90,7 +92,7 @@ A rejected push changes nothing: no rows, watermark, version, or authority clock
 5. `ping` is answered with `pong`, in order with everything else.
 6. Client errors (4xx codes) arrive as `error` frames and leave the session open; malformed frames and text messages also close it (1002 / 1003), and authority failures close it with 1011. Sessions idle for `--ws-idle-timeout-ms` (default 60 s) close with 1001, as does every session on shutdown.
 
-`WebSocketSyncClient` resubscribes from the engine's `serverVersion` and resends every pending mutation on each (re)connect, reconnecting with exponential backoff and equal jitter. It pings on a heartbeat and drops sockets that stay silent past the heartbeat timeout (half-open connections). After any `error` frame it drops the session, because pushes already in flight would only hit `mutation_gap`, and resends from its acknowledged watermark. `version_ahead` is fatal (`failed` state). Delivery is at-least-once with exactly-once effect.
+`WebSocketSyncClient` resubscribes from the engine's pull cursor on each (re)connect and resends every durable pending mutation (§6), reconnecting with exponential backoff and equal jitter. It pings on a heartbeat and drops sockets that stay silent past the heartbeat timeout (half-open connections). After an `error` frame it drops the session, because pushes already in flight would only hit `mutation_gap`, and resends from its acknowledged watermark. `authority_mismatch` and `version_ahead` are different: they start an authority resync (§6) on a fresh session. The client enters `failed` only when resyncs keep restarting: more than `maxResyncs` (default 3) in a row without a complete page (`resync_loop`). Delivery is at-least-once with exactly-once effect.
 
 ### Access control and limits
 
@@ -114,8 +116,22 @@ A rejected push changes nothing: no rows, watermark, version, or authority clock
 3. A row is deleted when it has a tombstone and no upsert newer than it.
 4. Rule 1–3 depend only on the set of accepted operations, never on arrival order; `sync_meta.server_version` advances only when a row's stored state actually changes.
 5. Push validation: every mutation's `clientId` equals the frame's, `mutationId` starts at 1, ids at or below the watermark are skipped as retries, and the next new id must be exactly `watermark + 1`.
-6. `PRAGMA user_version` records the schema (`SCHEMA_VERSION = 1`). Databases with another version, or unversioned legacy tables, are refused at open rather than reinterpreted.
-7. Tombstones are kept for the life of the database. A deleted row costs one small `sync_rows` entry (`data_json` is `{}` and only its clocks remain), and both of its jobs need it indefinitely: it rejects older upserts from replicas that were offline for any length of time, and it tells every replica that pulls from a version older than the delete that the row is gone. Compacting tombstones safely would need a retention horizon, a full-resync reply for replicas behind it, and a rule for writes older than it. That design belongs with durable replica state (ROADMAP milestone 3).
+6. `PRAGMA user_version` records the schema (`SCHEMA_VERSION = 2`). Schema 1 databases are migrated in place at open. The migration generates an authority id and stamps every existing row with the migration time as its commit time, so existing tombstones get a full retention period. Databases with any other version, or unversioned legacy tables, are refused at open rather than reinterpreted.
+7. A tombstone has two jobs. It rejects older upserts (rule 1), and it tells replicas that pull from before the delete that the row is gone. By default tombstones are kept for the life of the database. A deleted row costs one small `sync_rows` entry: `data_json` is `{}` and only its clocks remain.
+
+### Tombstone compaction
+
+`--tombstone-retention-ms` turns on compaction. It is off by default. A pass runs at startup and then every `--compaction-interval-ms` (default 1 h). Each pass purges, in one transaction, every deleted row whose last commit (`committed_ms`, the authority's wall clock) is older than the retention period. Each pass also raises two values in `sync_meta`:
+
+- `compacted_through`: the highest `serverVersion` purged. It is sent as `compactedThrough` on every page.
+- The purge floor: the newest HLC among the purged tombstones.
+
+Both jobs of a purged tombstone are replaced:
+
+1. **Writes older than the purge.** The authority treats a row it holds no record of as deleted at the purge floor. An upsert at or below the floor to such a row is ignored, with no version bump. This is the same rule as rule 1, applied to a tombstone that is no longer stored. Its effect matches the `gc_grace` rule of Cassandra-style stores: a replica offline longer than the retention period has any older write to a row the authority no longer holds discarded, including a new row whose HLC is older than the floor. The write's mutation id is still accepted, and the replica converges on the authority's state.
+2. **Replicas behind the horizon.** A replica whose pull cursor is below `compactedThrough` may have missed deletes that no longer exist as records. When a page shows a horizon that has passed the replica's cursor and that the replica has not seen yet, the replica restarts its pull from version 0 and rebuilds its base (a `compacted` resync, §6). Pages from version 0 never need tombstones: a fresh base holds only visible rows.
+
+Pick a retention period longer than the longest offline period whose writes must survive.
 
 ## 6. Rebase state machine
 
@@ -128,16 +144,47 @@ Given base state $B_v$ at `serverVersion` $v$ and pending local queue $P = [m_1,
    - Retire confirmed prefix $P' = \{ m \in P \mid m.\text{mutationId} > \max(w, w_{prev}) \}$. Push acknowledgements never retire mutations; only a pull does, because only a pull carries the rows they produced. For the same reason only the last page of a pull (`hasMore` false) retires anything: the rows an acknowledged mutation produced may sit on a later page.
    - Recompute $\text{project}(B_{v'}, P')$ in one synchronous pass before notifying `useSyncExternalStore` subscribers, preventing intermediate UI tearing. `queryTable` reuses the previous snapshot array and row objects whenever a table's visible content is unchanged, so unrelated writes and confirmations of already-projected values do not re-render.
 
-Until replica state is persisted (ROADMAP milestone 3), mutation ids restart at 1 in every new `SyncEngine`, so each engine instance needs a `clientId` the authority has not seen.
+An in-memory `SyncEngine` restarts its mutation ids at 1, so each instance needs a `clientId` the authority has not seen. A persisted replica keeps its `clientId`, ids, and clock across restarts.
+
+### Replica persistence
+
+`SyncEngine.persistTo(sink)` reports every state change as a `ReplicaChange`, with a sequence number:
+
+- `mutate`: a new pending mutation.
+- `rebase`: upserted and deleted base rows, plus the retired id prefix.
+- `replace`: the whole state, after a resync.
+
+Each change carries the replica's metadata: `clientId`, `authorityId`, `serverVersion`, `compactedThrough`, the acknowledged and next mutation ids, and the HLC. `exportState()` and `SyncEngine.restore(state)` round-trip a replica.
+
+`PersistedReplica` connects an engine to a `ReplicaStore` (`load`, `write`, `close`). Changes are batched, one `write` per microtask turn, so a burst of 5,000 mutations is a single transaction. A store must apply a batch atomically. `applyReplicaChanges` is the reference semantics. `@lumen-sync/opfs` implements a store on SQLite (`@sqlite.org/sqlite-wasm`) in a dedicated worker:
+
+- It uses the `opfs-sahpool` VFS on the Origin Private File System, which needs no cross-origin isolation.
+- It keeps one pool directory per replica name.
+- A Web Lock of the same name admits one tab at a time. Another tab gets `replica_locked` after `lockTimeoutMs`.
+
+**Durable before pushed.** A mutation is pushed only after the store confirms it (`markDurable`). Suppose the authority accepted a mutation and the replica then lost it in a crash. The replica would reassign that id to its next write, and the authority would discard that write as a retry. Await `PersistedReplica.flush()` to make the latest writes durable. A failed write is retried as one full rewrite of the state.
+
+### Resync
+
+A replica rebuilds its base from version 0 in two cases. Either way, pages go into a staging base and replace the visible base only on the complete page, so queries keep showing the old state until then. `SyncStatus.resyncing` names the reason.
+
+| Reason      | Trigger                                                                                                                                                                                         | Pending queue                                                                                                                                                                                                                                                               |
+| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `compacted` | A page with `compactedThrough` above the replica's cursor (when the cursor is not 0) and above the horizon it already knew                                                                      | Unchanged; pushes continue                                                                                                                                                                                                                                                  |
+| `authority` | A page with another `authorityId`; `authority_mismatch` or `version_ahead`; or `mutation_gap` when the follow-up pull reports `version_ahead` (a backup restore behind the replica's watermark) | Pushes stop. On the complete page, pending mutations are renumbered from the new authority's watermark + 1 and re-sent. Each keeps its HLC, so a mutation the new authority already holds is a last-writer-wins no-op. Rows acknowledged only by the old authority are gone |
+
+A restored backup keeps its authority id. If the restored database grows back past a replica's cursor before that replica reconnects, the replica cannot detect the restore. Start the server once with `--rotate-authority-id` after restoring.
 
 ## 7. Measurement gates
 
-| Gate                                | Workload                                                                                       | Target                                                                             | Verified by                                                         |
-| ----------------------------------- | ---------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
-| Local optimistic write + projection | 1,000 rows in table, 20 unacknowledged pending mutations                                       | Synchronous `mutate()` + projection <= 0.5 ms                                      | `packages/core/bench/projection.gate.ts` (`mise run bench`)         |
-| SQLite WAL authority batch push     | 100 mutations in one transaction on Apple M-series                                             | Commit latency p95 <= 2.5 ms                                                       | `crates/lumen-sync-core/tests/authority_gate.rs` (`mise run bench`) |
-| Reconnect convergence               | Two offline clients with 500 interleaved edits                                                 | Identical converged table snapshot across all replicas after one push + pull round | `packages/core/e2e/convergence.e2e.ts` (`mise run check:e2e`, CI)   |
-| Push-to-peer delta broadcast        | 50 sequential writes after 10 warm-up writes, one WebSocket writer and one reader on localhost | Peer sees the write in p95 < 20 ms                                                 | `packages/core/e2e/websocket.e2e.ts` (`mise run check:e2e`, CI)     |
-| Socket-drop durability              | 500 writes across 50 TCP resets of a live session                                              | Authority holds all 500 rows, watermark 500, replica pending queue empty           | `packages/core/e2e/websocket.e2e.ts` (`mise run check:e2e`, CI)     |
+| Gate                                | Workload                                                                                        | Target                                                                                              | Verified by                                                         |
+| ----------------------------------- | ----------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
+| Local optimistic write + projection | 1,000 rows in table, 20 unacknowledged pending mutations                                        | Synchronous `mutate()` + projection <= 0.5 ms                                                       | `packages/core/bench/projection.gate.ts` (`mise run bench`)         |
+| SQLite WAL authority batch push     | 100 mutations in one transaction on Apple M-series                                              | Commit latency p95 <= 2.5 ms                                                                        | `crates/lumen-sync-core/tests/authority_gate.rs` (`mise run bench`) |
+| Reconnect convergence               | Two offline clients with 500 interleaved edits                                                  | Identical converged table snapshot across all replicas after one push + pull round                  | `packages/core/e2e/convergence.e2e.ts` (`mise run check:e2e`, CI)   |
+| Push-to-peer delta broadcast        | 50 sequential writes after 10 warm-up writes, one WebSocket writer and one reader on localhost  | Peer sees the write in p95 < 20 ms                                                                  | `packages/core/e2e/websocket.e2e.ts` (`mise run check:e2e`, CI)     |
+| Socket-drop durability              | 500 writes across 50 TCP resets of a live session                                               | Authority holds all 500 rows, watermark 500, replica pending queue empty                            | `packages/core/e2e/websocket.e2e.ts` (`mise run check:e2e`, CI)     |
+| OPFS offline hydration              | 5,000 mutations offline in headless Chromium, tab closed without closing the replica, reopened  | Rows and pending queue hydrated offline in < 1.5 s; reconnect pushes each once and drains the queue | `packages/opfs/e2e/persistence.e2e.ts` (`mise run check:e2e`, CI)   |
+| Resync                              | Replica offline across tombstone compaction; replica whose authority is replaced behind one URL | Rebuilt base equals a fresh replica's view; offline writes survive and are re-sent                  | `packages/core/e2e/resync.e2e.ts` (`mise run check:e2e`, CI)        |
 
-The first two timing gates depend on the machine, so they run on demand rather than in CI. The push-to-peer bound is loose enough for CI (measured p95 0.4–1.8 ms on Apple M-series against a debug build).
+The first two timing gates depend on the machine, so they run on demand rather than in CI. The push-to-peer bound is loose enough for CI (measured p95 0.4–1.8 ms on Apple M-series against a debug build). OPFS hydration must finish within 1.5 s on CI runners. On Apple M-series it takes 90–130 ms, including starting the worker and loading SQLite. The 5,000 offline writes take about 5 ms, and the flush to OPFS about 60 ms.
