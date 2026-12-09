@@ -17,6 +17,7 @@ Lumen Sync gives web and native clients instant optimistic writes, offline mutat
 | `crates/lumen-sync-core`   | Rust 1.100, SQLite WAL                             | Bounded `Hlc`, `LS` binary wire codec, and `SqliteAuthorityEngine` with per-client idempotency watermarks         |
 | `crates/lumen-sync-server` | Rust 1.100, Hyper, Tokio                           | Standalone sync server (`lumen-sync-server`): `POST /v1/sync`, the `GET /v1/ws` live session, and `/healthz`      |
 | `packages/core`            | TypeScript 7.1 (`tsrs`)                            | `@lumen-sync/core` optimistic `SyncEngine`, rebase projection, `PresenceRoom`, HTTP and WebSocket transports      |
+| `packages/edge`            | Cloudflare Workers, Durable Objects SQLite, D1     | `@lumen-sync/edge` `EdgeSyncCoordinator` with hibernation-safe WebSocket presence and stateless `D1Authority`     |
 | `packages/opfs`            | SQLite WASM, OPFS, Web Workers                     | `@lumen-sync/opfs` browser persistence: replicas and their offline queues survive tab closes and reloads          |
 | `packages/react`           | React 19, TypeScript 7.1                           | `@lumen-sync/react` bindings (`SyncProvider`, `useQuery`, `useMutate`, `useSyncStatus`, `useConnection`)          |
 | `apps/console`             | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core` | Split-screen chaos playground demonstrating network partition, concurrent offline edits, and authoritative rebase |
@@ -96,6 +97,21 @@ cargo run -p lumen-sync-server -- --db lumen-sync.db --tombstone-retention-ms 25
 ```
 
 After restoring the database from a backup, start the server once with `--rotate-authority-id`. Replicas that saw the newer history then rebuild and resend their queues ([details](docs/design.md#resync)).
+
+## Cloudflare Edge host
+
+Deploy the same sync and presence protocol on Cloudflare Workers with Durable Object SQLite (`EdgeSyncCoordinator`, hibernation-safe WebSockets) or stateless Cloudflare D1 (`createD1Handler`):
+
+```ts
+import { createEdgeHandler, EdgeSyncCoordinator } from '@lumen-sync/edge';
+
+export { EdgeSyncCoordinator };
+export default createEdgeHandler({
+  resolveCoordinatorName: (req) => new URL(req.url).searchParams.get('workspace') ?? 'default',
+});
+```
+
+See [packages/edge/wrangler.jsonc](packages/edge/wrangler.jsonc) for the Durable Object SQLite migration (`new_sqlite_classes`) and optional D1 / auth / compaction bindings.
 
 ## License
 
