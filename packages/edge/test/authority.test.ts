@@ -1,0 +1,427 @@
+import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
+import {
+  type HlcTimestamp,
+  MAX_HLC_LOGICAL,
+  type PendingMutation,
+  type RowFields,
+} from '@lumen-sync/core';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+  SCHEMA_VERSION,
+  SqliteAuthority,
+  type SqlRow,
+  type SyncSqlStorage,
+} from '../src/authority.js';
+import {
+  authorized,
+  corsAllowOrigin,
+  originAllowed,
+  resolveConfig,
+  validateConfig,
+} from '../src/config.js';
+import { D1Authority } from '../src/d1.js';
+import { EdgeAuthorityError } from '../src/errors.js';
+import { type RunningEdgeHost, startEdgeMiniflare } from './bundle.js';
+
+/** Adapts Node 26's built-in `node:sqlite` `DatabaseSync` to `SyncSqlStorage`. */
+function createNodeSqlStorage(): { storage: SyncSqlStorage; db: DatabaseSync } {
+  const db = new DatabaseSync(':memory:');
+  let inTx = false;
+  const storage: SyncSqlStorage = {
+    exec<T extends SqlRow>(query: string, ...bindings: unknown[]): T[] {
+      const stmt = db.prepare(query);
+      const params = bindings as SQLInputValue[];
+      const trimmed = query.trimStart().toUpperCase();
+      if (trimmed.startsWith('SELECT')) {
+        return stmt.all(...params) as unknown as T[];
+      }
+      stmt.run(...params);
+      return [];
+    },
+    transactionSync<T>(fn: () => T): T {
+      if (inTx) return fn();
+      inTx = true;
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const result = fn();
+        db.exec('COMMIT');
+        return result;
+      } catch (error: unknown) {
+        db.exec('ROLLBACK');
+        throw error;
+      } finally {
+        inTx = false;
+      }
+    },
+  };
+  return { storage, db };
+}
+
+const NOW = 1_000_000;
+
+function hlc(wallMs: number, logical = 0, nodeId = 2): HlcTimestamp {
+  return { wallMs, logical, nodeId };
+}
+
+function mutation(
+  clientId: string,
+  mutationId: number,
+  rowId: string,
+  timestamp: HlcTimestamp,
+  patch: RowFields | null,
+  table = 'tasks',
+): PendingMutation {
+  return { clientId, mutationId, table, rowId, hlc: timestamp, patch };
+}
+
+function rng(seed: number): (n: number) => number {
+  let state = seed >>> 0 || 1;
+  return (n) => {
+    state ^= state << 13;
+    state >>>= 0;
+    state ^= state >>> 17;
+    state ^= state << 5;
+    state >>>= 0;
+    return state % n;
+  };
+}
+
+function authoritySnapshot(auth: SqliteAuthority) {
+  return auth
+    .pull('observer', 0, 10_000)
+    .records.map(({ table, rowId, deleted, data, hlc: rowClock }) => ({
+      table,
+      rowId,
+      deleted,
+      data,
+      hlc: rowClock,
+    }))
+    .toSorted((x, y) => x.rowId.localeCompare(y.rowId));
+}
+
+describe('SqliteAuthority (DO SQLite semantics)', () => {
+  it('converges identically regardless of arrival order across multiple seeds', () => {
+    for (const seed of [1, 42, 0x5eed]) {
+      const next = rng(seed);
+      const clientA: PendingMutation[] = [];
+      const clientB: PendingMutation[] = [];
+      let clockA = NOW;
+      let clockB = NOW;
+
+      for (let i = 0; i < 250; i += 1) {
+        const isA = next(2) === 0;
+        const list = isA ? clientA : clientB;
+        const id = list.length + 1;
+        const rowId = `r${next(12)}`;
+        if (isA) clockA += next(3);
+        else clockB += next(3);
+        const wallMs = isA ? clockA : clockB;
+        const ts = hlc(wallMs, next(4), isA ? 11 : 22);
+        const patch: RowFields | null =
+          next(6) === 0
+            ? null
+            : {
+                [['title', 'done', 'rank'][next(3)] ?? 'title']: i % 2 === 0 ? i : `v-${i}`,
+                by: isA ? 'a' : 'b',
+              };
+        list.push(mutation(isA ? 'a' : 'b', id, rowId, ts, patch));
+      }
+
+      // Order 1: all A then all B.
+      const auth1 = new SqliteAuthority(createNodeSqlStorage().storage);
+      auth1.applyPush('a', clientA, null, NOW + 5_000);
+      auth1.applyPush('b', clientB, null, NOW + 5_000);
+
+      // Order 2: all B then all A.
+      const auth2 = new SqliteAuthority(createNodeSqlStorage().storage);
+      auth2.applyPush('b', clientB, null, NOW + 5_000);
+      auth2.applyPush('a', clientA, null, NOW + 5_000);
+
+      // Order 3: interleaved single-mutation batches.
+      const auth3 = new SqliteAuthority(createNodeSqlStorage().storage);
+      let ia = 0;
+      let ib = 0;
+      while (ia < clientA.length || ib < clientB.length) {
+        if (ia < clientA.length) {
+          auth3.applyPush('a', [clientA[ia]!], null, NOW + 5_000);
+          ia += 1;
+        }
+        if (ib < clientB.length) {
+          auth3.applyPush('b', [clientB[ib]!], null, NOW + 5_000);
+          ib += 1;
+        }
+      }
+
+      const s1 = authoritySnapshot(auth1);
+      expect(authoritySnapshot(auth2)).toEqual(s1);
+      expect(authoritySnapshot(auth3)).toEqual(s1);
+    }
+  });
+
+  it('rejects drift, logical overflow, and mutation gaps with full transaction and clock rollback', () => {
+    const { storage } = createNodeSqlStorage();
+    const auth = new SqliteAuthority(storage, { maxDriftMs: 5_000 });
+
+    // Mutation gap rolls back an earlier valid mutation in the same batch.
+    expect(() =>
+      auth.applyPush(
+        'c1',
+        [
+          mutation('c1', 1, 'r1', hlc(NOW), { a: 1 }),
+          mutation('c1', 3, 'r2', hlc(NOW + 1), { a: 2 }),
+        ],
+        null,
+        NOW,
+      ),
+    ).toThrow(EdgeAuthorityError);
+    expect(auth.currentVersion()).toBe(0);
+    expect(auth.clientWatermark('c1')).toBe(0);
+
+    // Drift exceeded rejects without touching state.
+    expect(() =>
+      auth.applyPush('c1', [mutation('c1', 1, 'r1', hlc(NOW + 60_000), { a: 1 })], null, NOW),
+    ).toThrowError(expect.objectContaining({ status: 422, code: 'clock_drift_exceeded' }));
+    expect(auth.currentVersion()).toBe(0);
+
+    // Logical overflow rejects without advancing state or authority clock.
+    expect(() =>
+      auth.applyPush(
+        'c1',
+        [mutation('c1', 1, 'r1', hlc(NOW, MAX_HLC_LOGICAL, 2), { a: 1 })],
+        null,
+        NOW,
+      ),
+    ).toThrowError(expect.objectContaining({ status: 422, code: 'logical_overflow' }));
+    expect(auth.currentVersion()).toBe(0);
+
+    // Subsequent valid push still succeeds (clock was not poisoned).
+    const ok = auth.applyPush('c1', [mutation('c1', 1, 'r1', hlc(NOW), { a: 1 })], null, NOW);
+    expect(ok).toEqual({
+      serverVersion: 1,
+      lastMutationId: 1,
+      appliedCount: 1,
+      deduplicatedCount: 0,
+    });
+  });
+
+  it('enforces UTF-8 byte push limits and authority identity checks', () => {
+    const { storage } = createNodeSqlStorage();
+    const auth = new SqliteAuthority(storage, {
+      limits: {
+        maxMutations: 2,
+        maxFieldsPerPatch: 2,
+        maxIdentifierBytes: 6,
+        maxValueBytes: 5,
+      },
+    });
+
+    // Multi-byte UTF-8: '한글' is 6 bytes (ok), '한글!' is 7 bytes (over 6-byte limit).
+    expect(() =>
+      auth.applyPush('한글!', [mutation('한글!', 1, 'r1', hlc(NOW), { a: 1 })], null, NOW),
+    ).toThrowError(expect.objectContaining({ status: 413, code: 'limit_exceeded' }));
+
+    // Value byte limit.
+    expect(() =>
+      auth.applyPush('c1', [mutation('c1', 1, 'r1', hlc(NOW), { a: '123456' })], null, NOW),
+    ).toThrowError(expect.objectContaining({ status: 413, code: 'limit_exceeded' }));
+
+    // Authority mismatch rejected before touching storage.
+    expect(() =>
+      auth.applyPush('c1', [mutation('c1', 1, 'r1', hlc(NOW), { a: 'ok' })], 'wrong-id', NOW),
+    ).toThrowError(expect.objectContaining({ status: 409, code: 'authority_mismatch' }));
+
+    // Rotate authority id.
+    const before = auth.authorityId();
+    const after = auth.rotateAuthorityId();
+    expect(before).toMatch(/^[0-9a-f]{32}$/);
+    expect(after).toMatch(/^[0-9a-f]{32}$/);
+    expect(after).not.toBe(before);
+  });
+
+  it('compacts tombstones, raises compactedThrough, and blocks stale upserts via purgeFloor', () => {
+    const { storage } = createNodeSqlStorage();
+    const auth = new SqliteAuthority(storage);
+
+    auth.applyPush(
+      'c1',
+      [
+        mutation('c1', 1, 'r1', hlc(1_000, 0, 2), { title: 'alive' }),
+        mutation('c1', 2, 'r2', hlc(1_001, 0, 2), { title: 'doomed' }),
+        mutation('c1', 3, 'r2', hlc(1_005, 0, 2), null),
+      ],
+      null,
+      2_000,
+    );
+    expect(auth.hasTombstones()).toBe(true);
+
+    const compacted = auth.compactTombstones(2_500);
+    expect(compacted.purged).toBe(1);
+    expect(compacted.compactedThrough).toBe(3);
+    expect(compacted.purgeFloor).toEqual(hlc(1_005, 0, 2));
+    expect(auth.hasTombstones()).toBe(false);
+
+    // An upsert older than the purge floor on an absent row is ignored (no version bump),
+    // while its mutation id is still accepted.
+    const stale = auth.applyPush(
+      'c2',
+      [mutation('c2', 1, 'r2', hlc(1_002, 0, 3), { title: 'zombie' })],
+      null,
+      3_000,
+    );
+    expect(stale).toEqual({
+      serverVersion: 3,
+      lastMutationId: 1,
+      appliedCount: 1,
+      deduplicatedCount: 0,
+    });
+
+    // An upsert newer than the purge floor recreates the row cleanly.
+    const fresh = auth.applyPush(
+      'c2',
+      [mutation('c2', 2, 'r2', hlc(2_000, 0, 3), { title: 'reborn' })],
+      null,
+      3_000,
+    );
+    expect(fresh.serverVersion).toBe(4);
+    const page = auth.pull('c2', 0, 10);
+    expect(page.compactedThrough).toBe(3);
+    expect(page.records.map((r) => r.rowId)).toEqual(['r1', 'r2']);
+  });
+
+  it('refuses unsupported schema versions', () => {
+    const { storage, db } = createNodeSqlStorage();
+    db.exec(
+      `CREATE TABLE sync_meta (
+        id INTEGER PRIMARY KEY, schema_version INTEGER NOT NULL, server_version INTEGER NOT NULL,
+        authority_id TEXT NOT NULL, compacted_through INTEGER NOT NULL, purge_floor_json TEXT
+      );
+      INSERT INTO sync_meta VALUES (1, ${SCHEMA_VERSION + 99}, 0, 'abc', 0, NULL);`,
+    );
+    expect(() => new SqliteAuthority(storage)).toThrowError(
+      expect.objectContaining({ status: 500, code: 'unsupported_schema' }),
+    );
+  });
+});
+
+describe('EdgeConfig validation and guards', () => {
+  it('validates CORS origins, bearer tokens, and header guards', () => {
+    const config = resolveConfig({
+      LUMEN_SYNC_AUTH_TOKEN: 's3cret-token-0123456789',
+      LUMEN_SYNC_CORS_ORIGINS: 'https://app.example, http://localhost:5173',
+    });
+    expect(config.corsOrigins).toEqual(['https://app.example', 'http://localhost:5173']);
+
+    expect(originAllowed(new Headers(), config)).toBe(true);
+    expect(originAllowed(new Headers({ origin: 'https://app.example' }), config)).toBe(true);
+    expect(
+      originAllowed(
+        new Headers({ origin: 'http://127.0.0.1:4480', host: '127.0.0.1:4480' }),
+        config,
+      ),
+    ).toBe(true);
+    expect(
+      originAllowed(
+        new Headers({ origin: 'https://evil.example', host: '127.0.0.1:4480' }),
+        config,
+      ),
+    ).toBe(false);
+    expect(corsAllowOrigin(new Headers({ origin: 'https://app.example' }), config)).toBe(
+      'https://app.example',
+    );
+    expect(
+      corsAllowOrigin(
+        new Headers({ origin: 'http://127.0.0.1:4480', host: '127.0.0.1:4480' }),
+        config,
+      ),
+    ).toBeNull();
+
+    expect(authorized(new Headers(), config)).toBe(false);
+    expect(
+      authorized(new Headers({ authorization: 'Bearer s3cret-token-0123456789' }), config),
+    ).toBe(true);
+    expect(
+      authorized(
+        new Headers({
+          'sec-websocket-protocol': 'lumen-sync.v1, lumen-sync.bearer.s3cret-token-0123456789',
+        }),
+        config,
+      ),
+    ).toBe(true);
+
+    expect(() => validateConfig({ ...config, authToken: 'short' })).toThrow(RangeError);
+    expect(() => validateConfig({ ...config, corsOrigins: ['https://app.example/path'] })).toThrow(
+      RangeError,
+    );
+  });
+});
+
+describe('D1Authority (Miniflare D1)', () => {
+  let host: RunningEdgeHost;
+
+  beforeAll(async () => {
+    host = await startEdgeMiniflare({ durableObject: false, d1: true });
+  });
+
+  afterAll(async () => {
+    await host?.stop();
+  });
+
+  it('commits atomically, handles concurrent CAS retries, compacts tombstones, and paginates', async () => {
+    const db = await host.mf.getD1Database('DB');
+    const auth = new D1Authority(db, { maxPullRecords: 2 });
+
+    // Concurrent pushes from 4 independent clients exercise D1's commit_seq CAS rollback & retry.
+    const clients = ['d1-a', 'd1-b', 'd1-c', 'd1-d'];
+    const receipts = await Promise.all(
+      clients.map((client, idx) =>
+        auth.push(
+          client,
+          [
+            mutation(client, 1, `${client}-1`, hlc(NOW + idx, 0, idx + 1), { v: 1 }),
+            mutation(client, 2, `${client}-2`, hlc(NOW + idx + 10, 0, idx + 1), { v: 2 }),
+          ],
+          null,
+          NOW + 100,
+        ),
+      ),
+    );
+    for (const receipt of receipts) {
+      expect(receipt.appliedCount).toBe(2);
+      expect(receipt.lastMutationId).toBe(2);
+    }
+    expect(await auth.currentVersion()).toBe(8);
+
+    // Paging.
+    const page1 = await auth.pull('d1-a', 0);
+    expect(page1.records).toHaveLength(2);
+    expect(page1.hasMore).toBe(true);
+    const page4 = await auth.pull('d1-a', 6);
+    expect(page4.records).toHaveLength(2);
+    expect(page4.hasMore).toBe(false);
+    expect(page4.lastMutationId).toBe(2);
+
+    // Delete + compact tombstones.
+    await auth.push(
+      'd1-a',
+      [mutation('d1-a', 3, 'd1-a-1', hlc(NOW + 200, 0, 1), null)],
+      null,
+      NOW + 200,
+    );
+    const compacted = await auth.compactTombstones(NOW + 300);
+    expect(compacted.purged).toBe(1);
+    expect(compacted.compactedThrough).toBe(9);
+
+    // Authority rotation.
+    const oldId = await auth.authorityId();
+    const newId = await auth.rotateAuthorityId();
+    expect(newId).not.toBe(oldId);
+    await expect(
+      auth.push(
+        'd1-a',
+        [mutation('d1-a', 4, 'x', hlc(NOW + 400, 0, 1), { v: 1 })],
+        oldId,
+        NOW + 400,
+      ),
+    ).rejects.toMatchObject({ status: 409, code: 'authority_mismatch' });
+  });
+});

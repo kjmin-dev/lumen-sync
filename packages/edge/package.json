@@ -1,0 +1,38 @@
+{
+  "name": "@lumen-sync/edge",
+  "version": "0.1.0",
+  "description": "Cloudflare Durable Object SQLite and D1 authority host for Lumen Sync with hibernation-safe WebSocket presence.",
+  "license": "MIT",
+  "files": [
+    "dist"
+  ],
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./worker": {
+      "types": "./dist/entrypoint.d.ts",
+      "default": "./dist/entrypoint.js"
+    }
+  },
+  "scripts": {
+    "build": "tsrs -p tsconfig.build.json",
+    "typecheck": "tsrs -p tsconfig.build.json --noEmit && tsrs -p tsconfig.test.json --noEmit"
+  },
+  "dependencies": {
+    "@lumen-sync/core": "workspace:*"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "catalog:",
+    "@types/node": "catalog:",
+    "esbuild": "catalog:",
+    "miniflare": "catalog:",
+    "tsrs": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  }
+}

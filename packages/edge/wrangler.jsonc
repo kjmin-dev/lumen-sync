@@ -1,0 +1,34 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "lumen-sync-edge",
+  "main": "src/entrypoint.ts",
+  "compatibility_date": "2026-12-01",
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "SYNC_COORDINATOR",
+        "class_name": "EdgeSyncCoordinator",
+      },
+    ],
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["EdgeSyncCoordinator"],
+    },
+  ],
+  // Optional D1 host binding (for HTTP-only stateless D1 deployments):
+  // "d1_databases": [
+  //   {
+  //     "binding": "DB",
+  //     "database_name": "lumen-sync",
+  //     "database_id": "<DATABASE_ID>"
+  //   }
+  // ],
+  // Optional authority configuration:
+  // "vars": {
+  //   "LUMEN_SYNC_CORS_ORIGINS": "https://app.example",
+  //   "LUMEN_SYNC_MAX_PULL_RECORDS": "1000",
+  //   "LUMEN_SYNC_TOMBSTONE_RETENTION_MS": "2592000000"
+  // }
+}
