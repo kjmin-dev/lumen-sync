@@ -9,6 +9,7 @@
 | `crates/lumen-sync-core`   | `Hlc`, `SyncFrame` binary codec, and `SqliteAuthorityEngine`. Deterministic and synchronous; network transports stay out of this crate    |
 | `crates/lumen-sync-server` | Tokio + Hyper daemon wrapping `SqliteAuthorityEngine`: `POST /v1/sync`, the `GET /v1/ws` session, limits, auth, and graceful shutdown     |
 | `packages/core`            | `@lumen-sync/core`: `SyncEngine` rebase projection and resync, `HlcClock`, `PresenceRoom`, `LS` codec, transports, and `PersistedReplica` |
+| `packages/edge`            | `@lumen-sync/edge`: Cloudflare Durable Object SQLite `EdgeSyncCoordinator` with hibernation-safe WebSocket presence, plus `D1Authority`   |
 | `packages/opfs`            | `@lumen-sync/opfs`: `ReplicaStore` on SQLite (`@sqlite.org/sqlite-wasm`, `opfs-sahpool`) in a dedicated worker, one Web Lock per replica  |
 | `packages/react`           | `@lumen-sync/react`: `useSyncExternalStore` bindings with referentially stable query snapshots, plus `useConnection`                      |
 | `apps/console`             | `@lumen-sync/console`: split-screen network partition and rebase playground                                                               |

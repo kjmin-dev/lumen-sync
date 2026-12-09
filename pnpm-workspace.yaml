@@ -2,7 +2,12 @@ packages:
   - packages/*
   - apps/*
 
+allowBuilds:
+  esbuild: true
+  workerd: true
+
 catalog:
+  '@cloudflare/workers-types': 5.20261207.1
   '@lumen-ticks/core': ^0.1.0
   '@sqlite.org/sqlite-wasm': 3.54.1-build1
   '@tailwindcss/vite': ^4.3.5
@@ -10,7 +15,9 @@ catalog:
   '@types/react': ~19.3.0
   '@types/react-dom': ~19.3.0
   '@vitejs/plugin-react': ^6.3.0
+  esbuild: 0.28.2
   happy-dom: ^21.0.4
+  miniflare: 5.20261207.1
   playwright: ^1.65.2
   react: 19.3.0
   react-dom: 19.3.0
@@ -19,3 +26,6 @@ catalog:
   typescript: 7.1.0-beta
   vite: ^8.3.8
   vitest: ^5.1.0
+
+minimumReleaseAgeExclude:
+  - miniflare@5.20261207.1

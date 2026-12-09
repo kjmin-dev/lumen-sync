@@ -12,14 +12,15 @@
 
 ## 구성
 
-| 경로                       | 스택                                               | 역할                                                                                            |
-| -------------------------- | -------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| `crates/lumen-sync-core`   | Rust 1.100, SQLite WAL                             | HLC 시계, `LS` 바이너리 프레임 코덱, 멱등성 워터마크 기반 `SqliteAuthorityEngine`               |
-| `crates/lumen-sync-server` | Rust 1.100, Hyper, Tokio                           | 독립 실행형 동기화 데몬 (`lumen-sync-server`, HTTP `/v1/sync` · WebSocket `/v1/ws`)             |
-| `packages/core`            | TypeScript 7.1 (`tsrs`)                            | `@lumen-sync/core` 낙관적 `SyncEngine`, 리베이스 상태 머신, `PresenceRoom`, HTTP·WebSocket 전송 |
-| `packages/opfs`            | SQLite WASM, OPFS, Web Worker                      | `@lumen-sync/opfs` 브라우저 영속화: 탭을 닫거나 새로고침해도 replica와 오프라인 큐 유지         |
-| `packages/react`           | React 19, TypeScript 7.1                           | `@lumen-sync/react` 훅 (`SyncProvider`, `useQuery`, `useMutate`, `useSyncStatus`)               |
-| `apps/console`             | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core` | 분할 화면 네트워크 파티션 · 리베이스 시뮬레이션 콘솔                                            |
+| 경로                       | 스택                                               | 역할                                                                                               |
+| -------------------------- | -------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `crates/lumen-sync-core`   | Rust 1.100, SQLite WAL                             | HLC 시계, `LS` 바이너리 프레임 코덱, 멱등성 워터마크 기반 `SqliteAuthorityEngine`                  |
+| `crates/lumen-sync-server` | Rust 1.100, Hyper, Tokio                           | 독립 실행형 동기화 데몬 (`lumen-sync-server`, HTTP `/v1/sync` · WebSocket `/v1/ws`)                |
+| `packages/core`            | TypeScript 7.1 (`tsrs`)                            | `@lumen-sync/core` 낙관적 `SyncEngine`, 리베이스 상태 머신, `PresenceRoom`, HTTP·WebSocket 전송    |
+| `packages/edge`            | Cloudflare Workers, Durable Objects SQLite, D1     | `@lumen-sync/edge` Hibernation-safe WebSocket Presence 지원 `EdgeSyncCoordinator` 및 `D1Authority` |
+| `packages/opfs`            | SQLite WASM, OPFS, Web Worker                      | `@lumen-sync/opfs` 브라우저 영속화: 탭을 닫거나 새로고침해도 replica와 오프라인 큐 유지            |
+| `packages/react`           | React 19, TypeScript 7.1                           | `@lumen-sync/react` 훅 (`SyncProvider`, `useQuery`, `useMutate`, `useSyncStatus`)                  |
+| `apps/console`             | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core` | 분할 화면 네트워크 파티션 · 리베이스 시뮬레이션 콘솔                                               |
 
 ## 시작하기
 
@@ -60,6 +61,21 @@ new WebSocketSyncClient(replica.engine, { url: 'wss://sync.example/v1/ws' }).sta
 ```
 
 서버는 `--tombstone-retention-ms`로 오래된 삭제 tombstone을 정리할 수 있습니다. 정리 시점보다 오래 오프라인이었던 replica는 기본 상태를 자동으로 다시 구성합니다. 백업에서 데이터베이스를 복원한 뒤에는 서버를 `--rotate-authority-id`로 한 번 실행하세요([상세](docs/design.md#resync)).
+
+## Cloudflare Edge 호스트
+
+동일한 동기화·Presence 프로토콜을 Cloudflare Workers 위에서 Durable Object SQLite(`EdgeSyncCoordinator`, Hibernation-safe WebSocket) 또는 Cloudflare D1(`createD1Handler`)으로 실행할 수 있습니다.
+
+```ts
+import { createEdgeHandler, EdgeSyncCoordinator } from '@lumen-sync/edge';
+
+export { EdgeSyncCoordinator };
+export default createEdgeHandler({
+  resolveCoordinatorName: (req) => new URL(req.url).searchParams.get('workspace') ?? 'default',
+});
+```
+
+Durable Object SQLite 마이그레이션(`new_sqlite_classes`)과 선택적 D1·인증·컴팩션 환경 변수 예시는 [packages/edge/wrangler.jsonc](packages/edge/wrangler.jsonc)를 참고하세요.
 
 ## 라이선스
 
