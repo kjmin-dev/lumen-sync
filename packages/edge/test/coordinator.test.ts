@@ -137,11 +137,16 @@ describe('EdgeSyncCoordinator on Miniflare (workerd)', () => {
     const auth = { authorization: `Bearer ${TOKEN}` };
     const ping: SyncFrame = { kind: 'ping', sentAtMs: 7 };
 
-    // /healthz stays open without token.
-    const health = await fetch(`${secured.url}/healthz`);
-    expect(health.status).toBe(200);
-    expect(await health.json()).toMatchObject({
-      ok: true,
+    // /healthz stays open without token, and creates nothing: an authority exists from the first
+    // authenticated request on.
+    const health = async () => (await fetch(`${secured.url}/healthz`)).json();
+    const untouched = { ok: true, serverVersion: 0, authorityId: null };
+    expect(await health()).toEqual(untouched);
+    const pull: SyncFrame = { kind: 'pullRequest', clientId: 'h', sinceVersion: 0, shape: null };
+    expect((await postFrame(secured.url, pull)).status).toBe(401);
+    expect(await health()).toEqual(untouched);
+    expect((await postFrame(secured.url, pull, auth)).status).toBe(200);
+    expect(await health()).toMatchObject({
       serverVersion: 0,
       authorityId: expect.stringMatching(/^[0-9a-f]{32}$/),
     });
@@ -230,7 +235,14 @@ describe('EdgeSyncCoordinator on Miniflare (workerd)', () => {
     wsB.send(
       encodeFrame({
         kind: 'presence',
-        state: { room: 'board-1', clientId: 'ws-b', cursorX: 1, cursorY: 2, selectionId: null },
+        state: {
+          room: 'board-1',
+          clientId: 'ws-b',
+          cursorX: 1,
+          cursorY: 2,
+          selectionId: null,
+          left: false,
+        },
       }),
     );
     wsB.send(encodeFrame({ kind: 'ping', sentAtMs: 11 }));
@@ -239,12 +251,19 @@ describe('EdgeSyncCoordinator on Miniflare (workerd)', () => {
     const bPresencePromise = nextFrame(wsB);
     const httpPresence = await postFrame(open.url, {
       kind: 'presence',
-      state: { room: 'board-1', clientId: 'http-peer', cursorX: 9, cursorY: 8, selectionId: 'r1' },
+      state: {
+        room: 'board-1',
+        clientId: 'http-peer',
+        cursorX: 9,
+        cursorY: 8,
+        selectionId: 'r1',
+        left: false,
+      },
     });
     expect(httpPresence.status).toBe(200);
     expect(await bPresencePromise).toMatchObject({
       kind: 'presence',
-      state: { room: 'board-1', clientId: 'http-peer', cursorX: 9, selectionId: 'r1' },
+      state: { room: 'board-1', clientId: 'http-peer', cursorX: 9, selectionId: 'r1', left: false },
     });
 
     // Push over HTTP wakes subscribed WS sockets.
@@ -338,6 +357,48 @@ describe('EdgeSyncCoordinator on Miniflare (workerd)', () => {
     wsB.close(1000, 'done');
   });
 
+  it('announces a departure once the client’s last session in the room is gone', async () => {
+    const room = `leaving-${Date.now()}`;
+    const say = (ws: WebSocket, clientId: string, left = false) =>
+      ws.send(
+        encodeFrame({
+          kind: 'presence',
+          state: { room, clientId, cursorX: 1, cursorY: 1, selectionId: null, left },
+        }),
+      );
+    const settle = async (ws: WebSocket, sentAtMs: number) => {
+      ws.send(encodeFrame({ kind: 'ping', sentAtMs }));
+      expect(await nextFrame(ws)).toEqual({ kind: 'pong', sentAtMs });
+    };
+    const url = wsUrlOf(open.url);
+    const [watcher, old, current] = await Promise.all([openWs(url), openWs(url), openWs(url)]);
+    say(watcher, 'watcher');
+    await settle(watcher, 1);
+    // The client reconnected before the coordinator noticed that its first socket was dead.
+    const here = { kind: 'presence', state: { room, clientId: 'mover', left: false } };
+    say(old, 'mover');
+    expect(await nextFrame(watcher)).toMatchObject(here);
+    say(current, 'mover');
+    expect(await nextFrame(watcher)).toMatchObject(here);
+    old.close(1000, 'replaced');
+    await settle(watcher, 2);
+
+    current.close(1000, 'done');
+    const gone = { kind: 'presence', state: { room, clientId: 'mover', left: true } };
+    expect(await nextFrame(watcher)).toMatchObject(gone);
+
+    // Leaving by request, and only once.
+    const visitor = await openWs(url);
+    say(visitor, 'visitor');
+    expect(await nextFrame(watcher)).toMatchObject({ state: { clientId: 'visitor', left: false } });
+    say(visitor, 'visitor', true);
+    say(visitor, 'visitor', true);
+    expect(await nextFrame(watcher)).toMatchObject({ state: { clientId: 'visitor', left: true } });
+    visitor.close(1000, 'done');
+    await settle(watcher, 3);
+    watcher.close(1000, 'done');
+  });
+
   it('sends one partial page per request, and streams commits once caught up', async () => {
     const writer = new SyncEngine(`pages-${Date.now()}`, 31);
     for (let i = 0; i < 120; i += 1) writer.mutate('pages', `p${i}`, { i });
@@ -405,20 +466,41 @@ describe('EdgeSyncCoordinator on Miniflare (workerd)', () => {
     ws.send(
       encodeFrame({
         kind: 'presence',
-        state: { room: 'r1', clientId: 'p1', cursorX: 0, cursorY: 0, selectionId: null },
+        state: {
+          room: 'r1',
+          clientId: 'p1',
+          cursorX: 0,
+          cursorY: 0,
+          selectionId: null,
+          left: false,
+        },
       }),
     );
     ws.send(
       encodeFrame({
         kind: 'presence',
-        state: { room: 'r2', clientId: 'p1', cursorX: 0, cursorY: 0, selectionId: null },
+        state: {
+          room: 'r2',
+          clientId: 'p1',
+          cursorX: 0,
+          cursorY: 0,
+          selectionId: null,
+          left: false,
+        },
       }),
     );
     // Exceeds LUMEN_SYNC_MAX_ROOMS_PER_SESSION = 2.
     ws.send(
       encodeFrame({
         kind: 'presence',
-        state: { room: 'r3', clientId: 'p1', cursorX: 0, cursorY: 0, selectionId: null },
+        state: {
+          room: 'r3',
+          clientId: 'p1',
+          cursorX: 0,
+          cursorY: 0,
+          selectionId: null,
+          left: false,
+        },
       }),
     );
     expect(await nextFrame(ws)).toMatchObject({ kind: 'error', code: 'limit_exceeded' });

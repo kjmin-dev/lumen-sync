@@ -4,6 +4,7 @@ import {
   compareHlc,
   HlcClock,
   MAX_HLC_LOGICAL,
+  type PeerPresence,
   PresenceRoom,
   SyncEngine,
 } from '../src/index.js';
@@ -240,23 +241,31 @@ describe('HlcClock', () => {
   });
 });
 
+function at(room: string, clientId: string, updatedAtMs: number): PeerPresence {
+  return { room, clientId, cursorX: 10, cursorY: 20, selectionId: null, updatedAtMs };
+}
+
+function seen(rooms: PresenceRoom, now: number, room?: string): string[] {
+  return rooms.activePeers(now, room).map((p) => `${p.room}/${p.clientId}`);
+}
+
 describe('PresenceRoom', () => {
   it('expires stale presence peers', () => {
-    const room = new PresenceRoom(2_000);
-    room.upsert({
-      clientId: 'p1',
-      cursorX: 10,
-      cursorY: 20,
-      selectionId: null,
-      updatedAtMs: 1_000,
-    });
-    room.upsert({
-      clientId: 'p2',
-      cursorX: 40,
-      cursorY: 80,
-      selectionId: 'r1',
-      updatedAtMs: 2_500,
-    });
-    expect(room.activePeers(3_200).map((p) => p.clientId)).toEqual(['p2']);
+    const rooms = new PresenceRoom(2_000);
+    rooms.upsert(at('r1', 'p1', 1_000));
+    rooms.upsert(at('r1', 'p2', 2_500));
+    expect(seen(rooms, 3_200)).toEqual(['r1/p2']);
+  });
+
+  it('keeps a peer’s cursors in different rooms apart', () => {
+    const rooms = new PresenceRoom();
+    for (const room of ['r1', 'r2']) rooms.upsert(at(room, 'p1', 0));
+    rooms.upsert(at('r2', 'p2', 0));
+    expect(seen(rooms, 1)).toEqual(['r1/p1', 'r2/p1', 'r2/p2']);
+    expect(seen(rooms, 1, 'r1')).toEqual(['r1/p1']);
+    rooms.remove('r2', 'p1');
+    expect(seen(rooms, 1)).toEqual(['r1/p1', 'r2/p2']);
+    rooms.remove('r2');
+    expect(seen(rooms, 1)).toEqual(['r1/p1']);
   });
 });

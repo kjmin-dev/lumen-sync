@@ -174,7 +174,8 @@ pub struct Session {
     resync_streak: u32,
     last_inbound_ms: u64,
     own_presence: BTreeMap<String, Presence>,
-    peers: HashMap<String, Peer>,
+    /// By room and client id: a peer has a cursor in every room it joined.
+    peers: HashMap<(String, String), Peer>,
     snapshot: ConnectionSnapshot,
     actions: Vec<Action>,
 }
@@ -292,12 +293,21 @@ impl Session {
                 self.options.max_presence_rooms
             )));
         }
-        self.send_own_presence(engine, &presence);
+        self.send_presence_state(engine, &presence, false);
         self.own_presence.insert(presence.room.clone(), presence);
         Ok(())
     }
 
-    /// Peers seen in any joined room within the presence TTL, ordered by client id.
+    /// Leaves a presence room. Its peers are told at once.
+    pub fn leave_room(&mut self, engine: &SyncEngine, room: &str) {
+        if let Some(presence) = self.own_presence.remove(room) {
+            self.send_presence_state(engine, &presence, true);
+        }
+        self.peers.retain(|(joined, _), _| joined != room);
+    }
+
+    /// Peers seen in any joined room within the presence TTL, one entry per room and client,
+    /// ordered by client id.
     pub fn active_peers(&self, now_ms: u64) -> Vec<&Peer> {
         let ttl = millis(self.options.presence_ttl);
         let mut peers: Vec<&Peer> = self
@@ -305,7 +315,10 @@ impl Session {
             .values()
             .filter(|peer| now_ms.saturating_sub(peer.updated_at_ms) <= ttl)
             .collect();
-        peers.sort_by(|a, b| a.state.client_id.cmp(&b.state.client_id));
+        peers.sort_by(|a, b| {
+            let (a, b) = (&a.state, &b.state);
+            (&a.client_id, &a.room).cmp(&(&b.client_id, &b.room))
+        });
         peers
     }
 
@@ -411,13 +424,19 @@ impl Session {
                 }
             }
             SyncFrame::Presence { state } => {
-                self.peers.insert(
-                    state.client_id.clone(),
-                    Peer {
-                        state,
-                        updated_at_ms: now_ms,
-                    },
-                );
+                let key = (state.room.clone(), state.client_id.clone());
+                if state.left {
+                    self.peers.remove(&key);
+                } else {
+                    let updated_at_ms = now_ms;
+                    self.peers.insert(
+                        key,
+                        Peer {
+                            state,
+                            updated_at_ms,
+                        },
+                    );
+                }
                 let ttl = millis(self.options.presence_ttl);
                 self.peers
                     .retain(|_, peer| now_ms.saturating_sub(peer.updated_at_ms) <= ttl);
@@ -489,12 +508,12 @@ impl Session {
 
     fn resend_presence(&mut self, engine: &SyncEngine) {
         for presence in std::mem::take(&mut self.own_presence).into_values() {
-            self.send_own_presence(engine, &presence);
+            self.send_presence_state(engine, &presence, false);
             self.own_presence.insert(presence.room.clone(), presence);
         }
     }
 
-    fn send_own_presence(&mut self, engine: &SyncEngine, presence: &Presence) {
+    fn send_presence_state(&mut self, engine: &SyncEngine, presence: &Presence, left: bool) {
         self.send(&SyncFrame::Presence {
             state: PresenceState {
                 room: presence.room.clone(),
@@ -502,6 +521,7 @@ impl Session {
                 cursor_x: presence.cursor_x,
                 cursor_y: presence.cursor_y,
                 selection_id: presence.selection_id.clone(),
+                left,
             },
         });
     }
@@ -981,19 +1001,30 @@ mod tests {
                 .any(|f| matches!(f, SyncFrame::Presence { state } if state.client_id == "c-test"))
         );
 
-        let peer = SyncFrame::Presence {
+        let peer = |room: &str, left| SyncFrame::Presence {
             state: PresenceState {
-                room: "r".to_owned(),
+                room: room.to_owned(),
                 client_id: "peer".to_owned(),
                 cursor_x: 0,
                 cursor_y: 0,
                 selection_id: Some("t1".to_owned()),
+                left,
             },
         };
-        session.handle(&mut engine, message(1, &peer), NOW);
-        assert_eq!(session.snapshot().presence_revision, 1);
-        assert_eq!(session.active_peers(NOW + 15_000).len(), 1);
+        session.handle(&mut engine, message(1, &peer("r", false)), NOW);
+        session.handle(&mut engine, message(1, &peer("r2", false)), NOW);
+        assert_eq!(session.snapshot().presence_revision, 2);
+        assert_eq!(session.active_peers(NOW + 15_000).len(), 2, "one per room");
         assert_eq!(session.active_peers(NOW + 15_001).len(), 0);
+        session.handle(&mut engine, message(1, &peer("r2", true)), NOW);
+        assert_eq!(session.active_peers(NOW).len(), 1);
+
+        session.leave_room(&engine, "r");
+        assert!(matches!(
+            &drain(&mut session).1[..],
+            [SyncFrame::Presence { state }] if state.left && state.room == "r"
+        ));
+        assert_eq!(session.active_peers(NOW).len(), 0);
     }
 
     #[test]

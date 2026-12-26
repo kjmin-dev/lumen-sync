@@ -288,6 +288,19 @@ export class EdgeSyncCoordinator extends DurableObject<EdgeEnv> implements SyncT
       }
       case 'presence': {
         if (!this.bindClient(ws, state, frame.state.clientId, 'invalid_presence')) return;
+        try {
+          validatePresence(frame.state, this.config.limits.maxIdentifierBytes);
+        } catch (error: unknown) {
+          this.reject(ws, toEdgeError(error));
+          return;
+        }
+        if (frame.state.left) {
+          if (!state.rooms.includes(frame.state.room)) return;
+          state.rooms = state.rooms.filter((room) => room !== frame.state.room);
+          saveAttachment(ws, state);
+          this.announceDeparture(state, frame.state.room);
+          return;
+        }
         if (
           !state.rooms.includes(frame.state.room) &&
           state.rooms.length >= this.config.maxRoomsPerSession
@@ -300,12 +313,6 @@ export class EdgeSyncCoordinator extends DurableObject<EdgeEnv> implements SyncT
               `a session may join at most ${this.config.maxRoomsPerSession} presence rooms`,
             ),
           );
-          return;
-        }
-        try {
-          validatePresence(frame.state, this.config.limits.maxIdentifierBytes);
-        } catch (error: unknown) {
-          this.reject(ws, toEdgeError(error));
           return;
         }
         if (!state.rooms.includes(frame.state.room)) {
@@ -334,10 +341,12 @@ export class EdgeSyncCoordinator extends DurableObject<EdgeEnv> implements SyncT
   }
 
   override webSocketClose(ws: WebSocket, code: number, reason: string): void {
+    this.leaveRooms(ws);
     safeClose(ws, code, reason);
   }
 
   override webSocketError(ws: WebSocket): void {
+    this.leaveRooms(ws);
     safeClose(ws, 1011, 'websocket error');
   }
 
@@ -356,6 +365,11 @@ export class EdgeSyncCoordinator extends DurableObject<EdgeEnv> implements SyncT
     const method = request.method.toUpperCase();
 
     if (method === 'GET' && pathname === '/healthz') {
+      // Open to anyone, and the coordinator's name often comes from the URL. Only authenticated
+      // requests may create an authority, or strangers could fill the account with them.
+      if (!SqliteAuthority.exists(fromDurableObjectStorage(this.ctx.storage))) {
+        return jsonResponse(200, { ok: true, serverVersion: 0, authorityId: null });
+      }
       const authority = this.getAuthority();
       return jsonResponse(200, {
         ok: true,
@@ -583,6 +597,32 @@ export class EdgeSyncCoordinator extends DurableObject<EdgeEnv> implements SyncT
         this.streamDeltas(peer, peerState, false);
       }
     }
+  }
+
+  private leaveRooms(ws: WebSocket): void {
+    const state = readAttachment(ws);
+    const { rooms } = state;
+    if (rooms.length === 0) return;
+    // A socket can report an error and then its close: only the first one announces.
+    saveAttachment(ws, { ...state, rooms: [] });
+    for (const room of rooms) this.announceDeparture(state, room);
+  }
+
+  /**
+   * Tells the others in `room` that the session's client is gone, unless it is still there through
+   * another session: after a reconnect, the old one can end long after the new one joined.
+   */
+  private announceDeparture({ sessionId, clientId }: WsSessionAttachment, room: string): void {
+    if (clientId === null) return;
+    const stillThere = this.ctx.getWebSockets().some((peer) => {
+      const other = readAttachment(peer);
+      return (
+        other.sessionId !== sessionId && other.clientId === clientId && other.rooms.includes(room)
+      );
+    });
+    if (stillThere) return;
+    const gone = { room, clientId, cursorX: 0, cursorY: 0, selectionId: null, left: true };
+    this.relayPresence(sessionId, gone);
   }
 
   private relayPresence(fromSessionId: string | null, presence: PresenceState): void {

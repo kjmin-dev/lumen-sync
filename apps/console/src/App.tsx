@@ -49,7 +49,8 @@ function ReplicaPane({
           </h3>
           <p className="font-mono text-[10px] text-zinc-500">{replica.engine.clientId}</p>
           <p className="font-mono text-[10px] text-zinc-500">
-            {replica.storageNote ??
+            {(status.storageError && `not saved: ${status.storageError}`) ??
+              replica.storageNote ??
               `OPFS · ${replica.restored ? 'restored' : 'new'} · authority ${
                 replica.engine.authorityId?.slice(0, 8) ?? '—'
               }`}

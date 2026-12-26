@@ -138,6 +138,7 @@ fn fixtures() -> Vec<(&'static str, SyncFrame)> {
                     cursor_x: -12,
                     cursor_y: 480,
                     selection_id: None,
+                    left: false,
                 },
             },
         ),

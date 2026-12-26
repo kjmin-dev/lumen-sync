@@ -295,6 +295,29 @@ describe('PersistedReplica', () => {
     expect(replica.engine.pushableMutations().map((m) => m.mutationId)).toEqual([1, 2]);
   });
 
+  it('reports a store that cannot save, and retries it less and less often', async () => {
+    vi.useFakeTimers();
+    const store = new MemoryReplicaStore();
+    const replica = await PersistedReplica.open(store, { retryMs: 1_000 });
+    await replica.flush();
+    const write = vi.spyOn(store, 'write').mockRejectedValue(new Error('disk is full'));
+    replica.engine.mutate('t', 'a', { v: 1 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(replica.engine.getStatus()).toMatchObject({
+      storageError: 'disk is full',
+      pendingCount: 1,
+    });
+    write.mockClear();
+    await vi.advanceTimersByTimeAsync(180_000);
+    // After 1, 2, 4, 8, 16, 32, 60, and (at 123 + 60 s) 60 more seconds.
+    expect(write).toHaveBeenCalledTimes(7);
+
+    write.mockRestore();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(replica.engine.getStatus().storageError).toBeNull();
+    expect(replica.engine.pushableMutations()).toHaveLength(1);
+  });
+
   it('persists the renumbered queue of an authority resync before pushing it', async () => {
     const store = new MemoryReplicaStore();
     const replica = await PersistedReplica.open(store, { createClientId: () => 'device-2' });

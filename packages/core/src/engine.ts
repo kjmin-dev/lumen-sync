@@ -95,6 +95,11 @@ export interface SyncStatus {
   readonly lastRebaseLagMs: number;
   /** Set while the base is being rebuilt from version 0. */
   readonly resyncing: ResyncReason | null;
+  /**
+   * Why the replica's store (`PersistedReplica`) cannot save right now, such as a full disk. New
+   * writes stay on this device, unsaved and unsent, until it can.
+   */
+  readonly storageError: string | null;
 }
 
 export interface RowKey {
@@ -272,6 +277,7 @@ export class SyncEngine {
   private epoch = 0;
   private online = true;
   private lastRebaseLagMs = 0;
+  private storageError: string | null = null;
   private statusSnapshot: SyncStatus;
   private readonly snapshots = new Map<string, readonly Row[]>();
   private readonly dirtyTables = new Set<string>();
@@ -448,6 +454,13 @@ export class SyncEngine {
   /** Records the whole state as one `replace` change (after a failed write, for example). */
   persistFull(): void {
     if (this.sink) this.recordReplace();
+  }
+
+  /** For stores: reports a failed write, or `null` once one succeeded again. */
+  setStorageError(message: string | null): void {
+    if (this.storageError === message) return;
+    this.storageError = message;
+    this.emit();
   }
 
   /** Sequence number of the newest recorded change. */
@@ -778,6 +791,7 @@ export class SyncEngine {
       pendingCount: this.pending.length,
       lastRebaseLagMs: this.lastRebaseLagMs,
       resyncing: this.resync?.reason ?? null,
+      storageError: this.storageError,
     };
   }
 
@@ -789,7 +803,8 @@ export class SyncEngine {
       prev.serverVersion !== next.serverVersion ||
       prev.pendingCount !== next.pendingCount ||
       prev.lastRebaseLagMs !== next.lastRebaseLagMs ||
-      prev.resyncing !== next.resyncing
+      prev.resyncing !== next.resyncing ||
+      prev.storageError !== next.storageError
     ) {
       this.statusSnapshot = next;
     }

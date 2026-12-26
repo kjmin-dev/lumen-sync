@@ -444,14 +444,21 @@ describe('WebSocketSyncClient', () => {
     last().open();
     expect(last().take()).toContainEqual({
       kind: 'presence',
-      state: { room: 'r', clientId: 'c1', cursorX: 1, cursorY: 2, selectionId: null },
+      state: { room: 'r', clientId: 'c1', cursorX: 1, cursorY: 2, selectionId: null, left: false },
     });
 
     const peers = vi.fn<() => void>();
     client.subscribe(peers);
     last().deliver({
       kind: 'presence',
-      state: { room: 'r', clientId: 'c2', cursorX: 5, cursorY: 6, selectionId: 'row-1' },
+      state: {
+        room: 'r',
+        clientId: 'c2',
+        cursorX: 5,
+        cursorY: 6,
+        selectionId: 'row-1',
+        left: false,
+      },
     });
     expect(peers).toHaveBeenCalled();
     expect(client.getSnapshot().presenceRevision).toBe(1);
@@ -460,12 +467,26 @@ describe('WebSocketSyncClient', () => {
     ]);
     expect(client.presence.activePeers(clock + 5_001)).toEqual([]);
 
+    const elsewhere = { clientId: 'c2', cursorX: 7, cursorY: 7, selectionId: null };
+    last().deliver({ kind: 'presence', state: { ...elsewhere, room: 'r2', left: false } });
+    last().deliver({ kind: 'presence', state: { ...elsewhere, room: 'r', left: true } });
+    expect(client.activePeers()).toMatchObject([{ room: 'r2', clientId: 'c2' }]);
+    expect(client.activePeers('r')).toEqual([]);
+
+    client.sendPresence({ room: 'r3', cursorX: 0, cursorY: 0, selectionId: null });
+    last().take();
+    client.leaveRoom('r3');
+    client.leaveRoom('r3');
+    expect(last().take()).toMatchObject([
+      { kind: 'presence', state: { room: 'r3', clientId: 'c1', left: true } },
+    ]);
+
     last().drop();
     vi.advanceTimersByTime(100);
     last().open();
     expect(last().take()).toContainEqual({
       kind: 'presence',
-      state: { room: 'r', clientId: 'c1', cursorX: 1, cursorY: 2, selectionId: null },
+      state: { room: 'r', clientId: 'c1', cursorX: 1, cursorY: 2, selectionId: null, left: false },
     });
     client.stop();
   });

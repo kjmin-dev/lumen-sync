@@ -171,6 +171,8 @@ With durable replicas, the server can purge old delete tombstones. Replicas that
 cargo run -p lumen-sync-server -- --db lumen-sync.db --tombstone-retention-ms 2592000000  # 30 days
 ```
 
+Every push is on disk before it is acknowledged. `--durability normal` is faster but can lose acknowledged writes in a power failure ([details](docs/design.md#durability)).
+
 After restoring the database from a backup, start the server once with `--rotate-authority-id`. Replicas that saw the newer history then rebuild and resend their queues ([details](docs/design.md#resync)).
 
 ## Cloudflare Edge host

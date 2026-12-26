@@ -180,12 +180,13 @@ export function registerResyncSuite(
       for (let i = 0; i < 5; i += 1) other.mutate('docs', `b${i}`, { on: 'second' });
       await syncOnce(other, new HttpSyncTransport(second.url));
 
+      const before = live.replica.engine.authorityId;
       live.replica.engine.setOnline(true);
-      const target = await healthz(second.url);
       await until(
-        () => live.settled() && live.replica.engine.authorityId === target.authorityId,
+        () => live.settled() && live.replica.engine.authorityId !== before,
         'rebuild against the new authority',
       );
+      expect(live.replica.engine.authorityId).toBe((await healthz(second.url)).authorityId);
       expect([...live.resyncs]).toEqual(['authority']);
       // Rows acknowledged only by the old authority went with it; the queue was re-sent.
       const truth = await freshView(second.url, 'docs');
@@ -194,7 +195,7 @@ export function registerResyncSuite(
       expect(live.replica.engine.exportState()).toMatchObject({
         ackedMutationId: 2,
         nextMutationId: 3,
-        authorityId: target.authorityId,
+        authorityId: live.replica.engine.authorityId,
       });
     });
   });

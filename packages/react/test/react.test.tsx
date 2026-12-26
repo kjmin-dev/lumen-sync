@@ -197,7 +197,14 @@ describe('@lumen-sync/react bindings', () => {
 
     const rendersBefore = snapshots.length;
     act(() => {
-      const state = { room: 'r', clientId: 'peer', cursorX: 1, cursorY: 1, selectionId: null };
+      const state = {
+        room: 'r',
+        clientId: 'peer',
+        cursorX: 1,
+        cursorY: 1,
+        selectionId: null,
+        left: false,
+      };
       const data = encodeFrame({ kind: 'presence', state }).buffer;
       socket?.dispatch('message', new MessageEvent('message', { data }));
     });

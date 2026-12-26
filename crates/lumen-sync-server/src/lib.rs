@@ -5,6 +5,7 @@ mod authority;
 mod config;
 mod error;
 mod http;
+mod presence;
 mod ws;
 
 use std::net::SocketAddr;
@@ -15,31 +16,21 @@ use std::time::Duration;
 use ::http::{HeaderMap, StatusCode};
 use lumen_sync_core::{PresenceState, Principal, SqliteAuthorityEngine, SyncFrame};
 use tokio::net::TcpListener;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tracing::{info, warn};
 
 pub use crate::authority::Authority;
 use crate::config::bearer_tokens;
 pub use crate::config::{Authenticator, ServerConfig, WS_BEARER_PREFIX, WS_PROTOCOL};
 pub use crate::error::ApiError;
-
-/// Presence frames buffered per WebSocket session before a slow session starts skipping them.
-/// Presence is ephemeral, so dropping stale cursor positions is the intended behavior.
-const PRESENCE_BUFFER: usize = 1_024;
-
-#[derive(Debug, Clone)]
-pub(crate) struct PresenceEvent {
-    /// Session that sent it, so it is not echoed back; `None` for HTTP.
-    from_session: Option<u64>,
-    state: PresenceState,
-}
+use crate::presence::PresenceHub;
 
 /// Shared server state: configuration, the authority, and the presence hub.
 pub struct App {
     config: ServerConfig,
     authenticator: Option<Box<dyn Authenticator>>,
     authority: Authority,
-    presence: broadcast::Sender<PresenceEvent>,
+    presence: PresenceHub,
     connections: Arc<Semaphore>,
     next_session: AtomicU64,
     /// Same bound as push identifiers, applied to presence fields (which never reach storage).
@@ -75,7 +66,7 @@ impl App {
             Authority::new(engine, config.max_pull_records).map_err(|err| err.to_string())?;
         Ok(Arc::new(Self {
             connections: Arc::new(Semaphore::new(config.max_connections)),
-            presence: broadcast::Sender::new(PRESENCE_BUFFER),
+            presence: PresenceHub::default(),
             next_session: AtomicU64::new(1),
             max_identifier_bytes,
             authenticator,
@@ -104,11 +95,7 @@ impl App {
         self.next_session.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn publish_presence(
-        &self,
-        from_session: Option<u64>,
-        state: &PresenceState,
-    ) -> Result<(), ApiError> {
+    fn validate_presence(&self, state: &PresenceState) -> Result<(), ApiError> {
         let max = self.max_identifier_bytes;
         let fields = [
             Some(state.room.as_str()),
@@ -129,11 +116,6 @@ impl App {
                 format!("presence identifiers must be at most {max} bytes"),
             ));
         }
-        // No receivers is not an error: nobody is in any room yet.
-        let _ = self.presence.send(PresenceEvent {
-            from_session,
-            state: state.clone(),
-        });
         Ok(())
     }
 }

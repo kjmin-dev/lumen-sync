@@ -23,6 +23,7 @@ fn presence(client: &str, room: &str, x: i32) -> SyncFrame {
             cursor_x: x,
             cursor_y: 0,
             selection_id: None,
+            left: false,
         },
     }
 }
@@ -257,6 +258,23 @@ async fn websocket_streams_deltas_from_any_transport_and_fans_presence_out_per_r
     assert_eq!(delta_rows(&recv(&mut c).await).2, vec!["d-r1".to_owned()]);
     // `c` is in another room: it never saw `a`'s presence, and `a` never saw its own.
     assert_silent(&mut c, Duration::from_millis(100)).await;
+
+    // Whoever leaves the room, or closes its last session, is gone at once.
+    let mut leaving = presence("b", "board-1", 0);
+    if let SyncFrame::Presence { state } = &mut leaving {
+        state.left = true;
+    }
+    send(&mut b, &leaving).await;
+    let gone = |frame| match frame {
+        SyncFrame::Presence { state } => (state.client_id, state.left),
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(gone(recv(&mut a).await), ("b".to_owned(), true));
+    send(&mut c, &presence("c", "board-1", 1)).await;
+    assert_eq!(gone(recv(&mut a).await), ("c".to_owned(), false));
+    drop(c);
+    assert_eq!(gone(recv(&mut a).await), ("c".to_owned(), true));
+    assert_silent(&mut b, Duration::from_millis(100)).await;
 }
 
 #[tokio::test]
