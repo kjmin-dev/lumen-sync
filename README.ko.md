@@ -27,6 +27,16 @@
 | `packages/svelte`          | Svelte 5, TypeScript 7.1                           | `@lumen-sync/svelte`: 같은 API를 `{ current }` 값으로 제공                                         |
 | `apps/console`             | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core` | 분할 화면 네트워크 파티션 · 리베이스 시뮬레이션 콘솔                                               |
 
+## 문서
+
+문서는 영어로 되어 있습니다.
+
+- [시작하기](docs/getting-started.md): 오프라인에서도 되는 공유 할 일 목록을 React로 만듭니다.
+- [Shape, 신원, 권한](docs/authorization.md): 누가 어떤 행을 받고 바꾸는지 정합니다.
+- [배포와 운영](docs/operations.md): 직접 운영하는 서버와 Cloudflare, 백업, 제한, 문제 해결을 다룹니다.
+- [API 레퍼런스](docs/api.md): TypeScript 패키지의 API입니다.
+- [설계](docs/design.md): 일관성 모델과 통신 프로토콜입니다.
+
 ## 설치
 
 아직 알파 단계라 버전 사이에 API, 통신 형식, 저장 스키마가 바뀔 수 있습니다.

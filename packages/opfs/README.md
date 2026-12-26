@@ -34,7 +34,9 @@ export default defineConfig({
 
 ## More
 
-- [Overview and guides](https://github.com/kjmin-dev/lumen-sync#readme)
+- [Getting started](https://github.com/kjmin-dev/lumen-sync/blob/main/docs/getting-started.md)
+- [Permissions](https://github.com/kjmin-dev/lumen-sync/blob/main/docs/authorization.md) and [operation](https://github.com/kjmin-dev/lumen-sync/blob/main/docs/operations.md)
+- [API reference](https://github.com/kjmin-dev/lumen-sync/blob/main/docs/api.md)
 - [Consistency model, wire protocol, and limits](https://github.com/kjmin-dev/lumen-sync/blob/main/docs/design.md)
 
 MIT licensed.

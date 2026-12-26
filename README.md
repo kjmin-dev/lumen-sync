@@ -27,6 +27,14 @@ Lumen Sync gives web and native clients instant optimistic writes, offline mutat
 | `packages/svelte`          | Svelte 5, TypeScript 7.1                           | `@lumen-sync/svelte`: the same API as `{ current }` values (`provideSyncEngine`)                                  |
 | `apps/console`             | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core` | Split-screen chaos playground demonstrating network partition, concurrent offline edits, and authoritative rebase |
 
+## Documentation
+
+- [Getting started](docs/getting-started.md): a shared, offline-capable task list with React.
+- [Shapes, identities, and permissions](docs/authorization.md): who receives and changes which rows.
+- [Deployment and operation](docs/operations.md): your own server or Cloudflare, backups, limits, troubleshooting.
+- [API reference](docs/api.md): the TypeScript packages.
+- [Design](docs/design.md): the consistency model and the wire protocol.
+
 ## Install
 
 The packages are in alpha: APIs, the wire protocol, and storage schemas may still change between versions.
@@ -74,8 +82,9 @@ pnpm dev:console
 ```ts
 import { HttpSyncTransport, SyncEngine, syncOnce } from '@lumen-sync/core';
 
-// An in-memory engine needs a fresh client id per instance (see "Persistence" below).
-const engine = new SyncEngine(`client-${crypto.randomUUID()}`, 101);
+// Every replica needs ids of its own. An in-memory one is new each time (see "Persistence" below).
+const [nodeId = 0] = crypto.getRandomValues(new Uint32Array(1));
+const engine = new SyncEngine(`client-${crypto.randomUUID()}`, nodeId);
 engine.mutate('issues', 'iss-1', { title: 'Offline write', done: false });
 
 // Push pending mutations, pull authoritative deltas, and rebase: acknowledged mutations are

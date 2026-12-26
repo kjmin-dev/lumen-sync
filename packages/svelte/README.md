@@ -19,7 +19,8 @@ Needs Svelte 5.40 or later.
   import { provideSyncEngine } from '@lumen-sync/svelte';
   import Tasks from './Tasks.svelte';
 
-  const engine = new SyncEngine(`client-${crypto.randomUUID()}`, 101);
+  const [nodeId = 0] = crypto.getRandomValues(new Uint32Array(1));
+  const engine = new SyncEngine(`client-${crypto.randomUUID()}`, nodeId);
   new WebSocketSyncClient(engine, { url: 'ws://127.0.0.1:4480/v1/ws' }).start();
   provideSyncEngine(engine);
 </script>
@@ -45,7 +46,9 @@ The client and the server are described in [`@lumen-sync/core`](https://github.c
 
 ## More
 
-- [Overview and guides](https://github.com/kjmin-dev/lumen-sync#readme)
+- [Getting started](https://github.com/kjmin-dev/lumen-sync/blob/main/docs/getting-started.md)
+- [Permissions](https://github.com/kjmin-dev/lumen-sync/blob/main/docs/authorization.md) and [operation](https://github.com/kjmin-dev/lumen-sync/blob/main/docs/operations.md)
+- [API reference](https://github.com/kjmin-dev/lumen-sync/blob/main/docs/api.md)
 - [Consistency model, wire protocol, and limits](https://github.com/kjmin-dev/lumen-sync/blob/main/docs/design.md)
 
 MIT licensed.

@@ -42,11 +42,13 @@ Clients connect to `wss://<worker>/v1/ws` with [`@lumen-sync/core`](https://gith
 
 ## Before going public
 
-Without further setup, anyone who can reach the Worker can read and write everything. Set the secret `LUMEN_SYNC_AUTH_TOKEN` for one shared token, or override `authenticate` and `policy` to decide per user: see [partial sync and authorization](https://github.com/kjmin-dev/lumen-sync#partial-sync-and-authorization). `LUMEN_SYNC_CORS_ORIGINS` lists the browser origins that may connect.
+Without further setup, anyone who can reach the Worker can read and write everything. Set the secret `LUMEN_SYNC_AUTH_TOKEN` for one shared token, or override `authenticate` and `policy` to decide per user: see [identities and permissions](https://github.com/kjmin-dev/lumen-sync/blob/main/docs/authorization.md). `LUMEN_SYNC_CORS_ORIGINS` lists the browser origins that may connect.
 
 ## More
 
-- [Overview and guides](https://github.com/kjmin-dev/lumen-sync#readme)
+- [Getting started](https://github.com/kjmin-dev/lumen-sync/blob/main/docs/getting-started.md)
+- [Permissions](https://github.com/kjmin-dev/lumen-sync/blob/main/docs/authorization.md) and [operation](https://github.com/kjmin-dev/lumen-sync/blob/main/docs/operations.md)
+- [API reference](https://github.com/kjmin-dev/lumen-sync/blob/main/docs/api.md)
 - [Consistency model, wire protocol, and limits](https://github.com/kjmin-dev/lumen-sync/blob/main/docs/design.md)
 
 MIT licensed.

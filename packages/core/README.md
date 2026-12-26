@@ -13,8 +13,9 @@ npm install @lumen-sync/core
 ```ts
 import { SyncEngine, WebSocketSyncClient } from '@lumen-sync/core';
 
-// An in-memory engine needs a fresh client id each time.
-const engine = new SyncEngine(`client-${crypto.randomUUID()}`, 101);
+// Every replica needs ids of its own. An in-memory one is new each time.
+const [nodeId = 0] = crypto.getRandomValues(new Uint32Array(1));
+const engine = new SyncEngine(`client-${crypto.randomUUID()}`, nodeId);
 const client = new WebSocketSyncClient(engine, { url: 'ws://127.0.0.1:4480/v1/ws' });
 client.start();
 
@@ -46,7 +47,9 @@ macOS blocks downloaded binaries that Apple has not notarized, and these are not
 
 ## More
 
-- [Overview and guides](https://github.com/kjmin-dev/lumen-sync#readme)
+- [Getting started](https://github.com/kjmin-dev/lumen-sync/blob/main/docs/getting-started.md)
+- [Permissions](https://github.com/kjmin-dev/lumen-sync/blob/main/docs/authorization.md) and [operation](https://github.com/kjmin-dev/lumen-sync/blob/main/docs/operations.md)
+- [API reference](https://github.com/kjmin-dev/lumen-sync/blob/main/docs/api.md)
 - [Consistency model, wire protocol, and limits](https://github.com/kjmin-dev/lumen-sync/blob/main/docs/design.md)
 
 MIT licensed.
