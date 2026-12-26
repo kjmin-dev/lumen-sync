@@ -147,8 +147,8 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * Validates a push batch before any storage work. Order of checks matches Rust `validate_push`:
- * size limits (`413 limit_exceeded`) are checked before semantic validity (`422 invalid_push`).
+ * Checks what makes a push a well-formed batch, before any storage work. Order of checks matches
+ * Rust `validate_push`. What a single mutation holds is checked by `contentViolation`.
  */
 export function validatePush(
   clientId: string,
@@ -173,44 +173,6 @@ export function validatePush(
     );
   }
   for (const m of mutations) {
-    if (
-      utf8ByteLength(m.table) > limits.maxIdentifierBytes ||
-      utf8ByteLength(m.rowId) > limits.maxIdentifierBytes
-    ) {
-      throw new EdgeAuthorityError(
-        413,
-        'limit_exceeded',
-        `mutation ${m.mutationId}: table and row_id must be at most ${limits.maxIdentifierBytes} bytes`,
-      );
-    }
-    if (isPlainObject(m.patch)) {
-      const entries = Object.entries(m.patch);
-      if (entries.length > limits.maxFieldsPerPatch) {
-        throw new EdgeAuthorityError(
-          413,
-          'limit_exceeded',
-          `mutation ${m.mutationId}: ${entries.length} fields in one patch (max ${limits.maxFieldsPerPatch})`,
-        );
-      }
-      for (const [name, value] of entries) {
-        if (utf8ByteLength(name) > limits.maxIdentifierBytes) {
-          throw new EdgeAuthorityError(
-            413,
-            'limit_exceeded',
-            `mutation ${m.mutationId}: field names must be at most ${limits.maxIdentifierBytes} bytes`,
-          );
-        }
-        if (typeof value === 'string' && utf8ByteLength(value) > limits.maxValueBytes) {
-          throw new EdgeAuthorityError(
-            413,
-            'limit_exceeded',
-            `mutation ${m.mutationId}: field \`${name}\` is longer than ${limits.maxValueBytes} bytes`,
-          );
-        }
-      }
-    }
-  }
-  for (const m of mutations) {
     if (m.clientId !== clientId) {
       throw new EdgeAuthorityError(
         422,
@@ -225,32 +187,38 @@ export function validatePush(
         `mutation ${m.mutationId}: mutation_id must start at 1`,
       );
     }
-    if (m.table.length === 0 || m.rowId.length === 0) {
-      throw new EdgeAuthorityError(
-        422,
-        'invalid_push',
-        `mutation ${m.mutationId}: table and row_id must not be empty`,
-      );
+  }
+}
+
+/**
+ * Why the authority cannot store `m`, or `null` when it can. Such a mutation is consumed like one a
+ * policy rejects: failing its push would hold up everything queued behind it for good.
+ */
+export function contentViolation(m: PendingMutation, limits: PushLimits): string | null {
+  const { maxIdentifierBytes, maxFieldsPerPatch, maxValueBytes } = limits;
+  if (m.table.length === 0 || m.rowId.length === 0) return 'table and row_id must not be empty';
+  if (
+    utf8ByteLength(m.table) > maxIdentifierBytes ||
+    utf8ByteLength(m.rowId) > maxIdentifierBytes
+  ) {
+    return `table and row_id must be at most ${maxIdentifierBytes} bytes`;
+  }
+  if (m.patch === null) return null;
+  if (!isPlainObject(m.patch)) return 'patch must be a JSON object or null';
+  const entries = Object.entries<unknown>(m.patch);
+  if (entries.length > maxFieldsPerPatch) {
+    return `${entries.length} fields in one patch (max ${maxFieldsPerPatch})`;
+  }
+  for (const [name, value] of entries) {
+    if (utf8ByteLength(name) > maxIdentifierBytes) {
+      return `field names must be at most ${maxIdentifierBytes} bytes`;
     }
-    if (m.patch !== null) {
-      if (!isPlainObject(m.patch)) {
-        throw new EdgeAuthorityError(
-          422,
-          'invalid_push',
-          `mutation ${m.mutationId}: patch must be a JSON object or null`,
-        );
-      }
-      for (const value of Object.values(m.patch)) {
-        if (!isFieldValue(value)) {
-          throw new EdgeAuthorityError(
-            422,
-            'invalid_push',
-            `mutation ${m.mutationId}: patch values must be string, number, boolean, or null`,
-          );
-        }
-      }
+    if (!isFieldValue(value)) return 'patch values must be string, number, boolean, or null';
+    if (typeof value === 'string' && utf8ByteLength(value) > maxValueBytes) {
+      return `field \`${name}\` is longer than ${maxValueBytes} bytes`;
     }
   }
+  return null;
 }
 
 export function validatePresence(state: PresenceState, maxIdentifierBytes: number): void {

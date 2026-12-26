@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 use thiserror::Error;
 
 pub use crate::policy::{Audience, Decision, Policy, Principal, Rejection, Write};
-use crate::policy::{Candidate, Departures, View, Visibility, bounded_reason, run_hook};
+use crate::policy::{Candidate, Departures, View, Visibility, run_hook};
 pub use crate::shape::{Condition, MAX_SHAPE_BYTES, Op, Shape, TableShape};
 
 pub const FRAME_MAGIC: [u8; 2] = *b"LS";
@@ -435,11 +435,11 @@ impl RowState {
     }
 }
 
-/// Upper bounds on what one push may carry. Checked before any storage work, so an oversized
-/// batch is rejected with [`SyncError::LimitExceeded`] without touching the database.
+/// Upper bounds on what one push may carry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PushLimits {
-    /// Mutations per push frame. Clients split larger queues into several pushes.
+    /// Mutations per push frame. A larger push is refused whole with
+    /// [`SyncError::LimitExceeded`]; clients split longer queues into several pushes.
     pub max_mutations: usize,
     /// Fields in one upsert patch.
     pub max_fields_per_patch: usize,
@@ -460,6 +460,52 @@ impl Default for PushLimits {
     }
 }
 
+impl MutationEnvelope {
+    /// Why no authority with these limits can store this mutation, or `None` when one can. The
+    /// authority consumes such a mutation like one its policy rejects: failing the push would
+    /// hold up everything queued behind it for good.
+    pub fn violation(&self, limits: &PushLimits) -> Option<String> {
+        let max_name = limits.max_identifier_bytes;
+        if self.table.is_empty() || self.row_id.is_empty() {
+            return Some("table and row_id must not be empty".to_owned());
+        }
+        if self.table.len() > max_name || self.row_id.len() > max_name {
+            return Some(format!("table and row_id must be at most {max_name} bytes"));
+        }
+        let fields = match &self.patch {
+            None => return None,
+            Some(Value::Object(fields)) => fields,
+            Some(_) => return Some("patch must be a JSON object or null".to_owned()),
+        };
+        if fields.len() > limits.max_fields_per_patch {
+            return Some(format!(
+                "{} fields in one patch (max {})",
+                fields.len(),
+                limits.max_fields_per_patch
+            ));
+        }
+        fields.iter().find_map(|(name, value)| {
+            if name.len() > max_name {
+                return Some(format!("field names must be at most {max_name} bytes"));
+            }
+            if !shape::is_scalar(value) {
+                return Some("patch values must be string, number, boolean, or null".to_owned());
+            }
+            let too_long = value
+                .as_str()
+                .is_some_and(|text| text.len() > limits.max_value_bytes);
+            too_long.then(|| {
+                format!(
+                    "field `{name}` is longer than {} bytes",
+                    limits.max_value_bytes
+                )
+            })
+        })
+    }
+}
+
+/// Checks what makes a push a well-formed batch, before any storage work. What a single mutation
+/// holds is checked by [`MutationEnvelope::violation`].
 fn validate_push(
     client_id: &str,
     mutations: &[MutationEnvelope],
@@ -484,48 +530,6 @@ fn validate_push(
         )));
     }
     for m in mutations {
-        let over = |what: &str| {
-            Err(SyncError::LimitExceeded(format!(
-                "mutation {}: {what}",
-                m.mutation_id
-            )))
-        };
-        if m.table.len() > limits.max_identifier_bytes
-            || m.row_id.len() > limits.max_identifier_bytes
-        {
-            return over(&format!(
-                "table and row_id must be at most {} bytes",
-                limits.max_identifier_bytes
-            ));
-        }
-        if let Some(Value::Object(fields)) = &m.patch {
-            if fields.len() > limits.max_fields_per_patch {
-                return over(&format!(
-                    "{} fields in one patch (max {})",
-                    fields.len(),
-                    limits.max_fields_per_patch
-                ));
-            }
-            for (name, value) in fields {
-                if name.len() > limits.max_identifier_bytes {
-                    return over(&format!(
-                        "field names must be at most {} bytes",
-                        limits.max_identifier_bytes
-                    ));
-                }
-                if value
-                    .as_str()
-                    .is_some_and(|v| v.len() > limits.max_value_bytes)
-                {
-                    return over(&format!(
-                        "field `{name}` is longer than {} bytes",
-                        limits.max_value_bytes
-                    ));
-                }
-            }
-        }
-    }
-    for m in mutations {
         let fail = |reason: &str| {
             Err(SyncError::InvalidPush(format!(
                 "mutation {}: {reason}",
@@ -537,18 +541,6 @@ fn validate_push(
         }
         if m.mutation_id == 0 {
             return fail("mutation_id must start at 1");
-        }
-        if m.table.is_empty() || m.row_id.is_empty() {
-            return fail("table and row_id must not be empty");
-        }
-        match &m.patch {
-            None => {}
-            Some(Value::Object(fields)) => {
-                if fields.values().any(|v| v.is_array() || v.is_object()) {
-                    return fail("patch values must be string, number, boolean, or null");
-                }
-            }
-            Some(_) => return fail("patch must be a JSON object or null"),
         }
     }
     Ok(())
@@ -815,7 +807,8 @@ impl SqliteAuthorityEngine {
     /// [`SyncError::MutationGap`]. Any error rolls back every row, watermark, version, and clock
     /// change made by the batch.
     ///
-    /// A mutation the [`Policy`] rejects is consumed: it changes no row but advances the
+    /// A mutation the [`Policy`] rejects, or that holds what the authority cannot store
+    /// ([`MutationEnvelope::violation`]), is consumed: it changes no row but advances the
     /// watermark, so the replica retires it and the mutations queued behind it go through. The
     /// first identified principal to push for a client id owns it from then on.
     pub fn apply_push_as(
@@ -863,19 +856,17 @@ impl SqliteAuthorityEngine {
             }
             clock = clock.observe_remote(&m.hlc, physical_now_ms, self.max_drift_ms)?;
             client.watermark = m.mutation_id;
+            if let Some(violation) = m.violation(&self.limits) {
+                let rejection = Rejection::new(m, format!("invalid mutation: {violation}"));
+                client.rejections.push(rejection.clone());
+                rejections.push(rejection);
+                continue;
+            }
 
             let mut row = read_row(&tx, &m.table, &m.row_id)?
                 .unwrap_or_else(|| StoredRow::absent(purge_floor.as_ref()));
-            let patch = match &m.patch {
-                None => None,
-                Some(Value::Object(fields)) => Some(fields),
-                Some(_) => {
-                    return Err(SyncError::InvalidPush(format!(
-                        "mutation {}: patch must be a JSON object or null",
-                        m.mutation_id
-                    )));
-                }
-            };
+            // Anything but an object was refused above.
+            let patch = m.patch.as_ref().and_then(Value::as_object);
             let decision = policy.as_deref().map_or(Ok(Decision::Accept), |policy| {
                 let write = Write {
                     table: &m.table,
@@ -902,12 +893,7 @@ impl SqliteAuthorityEngine {
                     rewritten.as_ref()
                 }
                 Decision::Reject(reason) => {
-                    let rejection = Rejection {
-                        mutation_id: m.mutation_id,
-                        table: m.table.clone(),
-                        row_id: m.row_id.clone(),
-                        reason: bounded_reason(reason),
-                    };
+                    let rejection = Rejection::new(m, reason);
                     client.rejections.push(rejection.clone());
                     rejections.push(rejection);
                     continue;
@@ -1876,7 +1862,7 @@ mod tests {
     }
 
     #[test]
-    fn push_validation_rejects_foreign_client_ids_and_non_scalar_patches() {
+    fn push_validation_rejects_foreign_client_ids_and_zero_mutation_ids() {
         let mut engine = engine();
         let foreign = mutation("b", 1, "t-1", Hlc::new(NOW, 0, 1), Some(json!({"x": 1})));
         assert!(matches!(
@@ -1885,22 +1871,6 @@ mod tests {
         ));
         assert!(matches!(
             engine.apply_push("", &[], NOW),
-            Err(SyncError::InvalidPush(_))
-        ));
-        let nested = mutation(
-            "a",
-            1,
-            "t-1",
-            Hlc::new(NOW, 0, 1),
-            Some(json!({"x": {"deep": 1}})),
-        );
-        assert!(matches!(
-            engine.apply_push("a", &[nested], NOW),
-            Err(SyncError::InvalidPush(_))
-        ));
-        let scalar_patch = mutation("a", 1, "t-1", Hlc::new(NOW, 0, 1), Some(json!(7)));
-        assert!(matches!(
-            engine.apply_push("a", &[scalar_patch], NOW),
             Err(SyncError::InvalidPush(_))
         ));
         let zero = mutation("a", 0, "t-1", Hlc::new(NOW, 0, 1), Some(json!({})));
@@ -1952,60 +1922,59 @@ mod tests {
     }
 
     #[test]
-    fn push_limits_reject_oversized_batches_before_touching_storage() {
-        let limits = PushLimits {
+    fn oversized_pushes_are_refused_before_touching_storage() {
+        let mut engine = engine().with_limits(PushLimits {
             max_mutations: 3,
+            max_identifier_bytes: 8,
+            ..PushLimits::default()
+        });
+        let batch: Vec<_> = (1..=4)
+            .map(|id| mutation("c1", id, "r1", Hlc::new(NOW, 0, 2), Some(json!({"a": 1}))))
+            .collect();
+        for (client, batch) in [("c1", &batch[..]), ("client-id-too-long", &[])] {
+            let err = engine.apply_push(client, batch, NOW).expect_err("limit");
+            assert_eq!(err.code(), "limit_exceeded", "{err}");
+        }
+        assert_eq!(engine.client_watermark("c1").expect("mark"), 0);
+    }
+
+    /// Failing the push would leave the mutation at the head of the client's queue for good.
+    #[test]
+    fn a_mutation_the_authority_cannot_store_is_consumed_and_reported() {
+        let mut engine = engine().with_limits(PushLimits {
+            max_mutations: 10,
             max_fields_per_patch: 2,
             max_identifier_bytes: 8,
             max_value_bytes: 4,
-        };
-        let mut engine = engine().with_limits(limits);
-        let ok = |id: u64, patch: Value| mutation("c1", id, "r1", Hlc::new(NOW, 0, 2), Some(patch));
-        let cases = [
-            (
-                "c1",
-                (1..=4)
-                    .map(|id| ok(id, json!({"a": 1})))
-                    .collect::<Vec<_>>(),
-            ),
-            ("c1", vec![ok(1, json!({"a": 1, "b": 2, "c": 3}))]),
-            ("c1", vec![ok(1, json!({"field-name-too-long": 1}))]),
-            ("c1", vec![ok(1, json!({"a": "12345"}))]),
-            (
-                "c1",
-                vec![mutation(
-                    "c1",
-                    1,
-                    "row-id-too-long",
-                    Hlc::new(NOW, 0, 2),
-                    None,
-                )],
-            ),
-            ("client-id-too-long", vec![]),
+        });
+        let hlc = Hlc::new(NOW, 0, 2);
+        let write = |id, patch| mutation("c1", id, "r1", hlc.clone(), Some(patch));
+        let long_row = "r".repeat(5_000);
+        let push = [
+            write(1, json!({"a": 1, "b": 2, "c": 3})),
+            write(2, json!({"field-name-too-long": 1})),
+            write(3, json!({"a": "\u{e9}\u{e9}\u{e9}"})),
+            write(4, json!({"a": {"deep": 1}})),
+            write(5, json!(7)),
+            mutation("c1", 6, &long_row, hlc.clone(), None),
+            mutation("c1", 7, "", hlc.clone(), None),
+            // Exactly at every limit; strings count bytes, not characters.
+            write(8, json!({"name1234": "\u{e9}\u{e9}", "b": null})),
         ];
-        for (client, batch) in cases {
-            let err = engine.apply_push(client, &batch, NOW).expect_err("limit");
-            assert_eq!(err.code(), "limit_exceeded", "{err}");
-        }
-        assert_eq!(engine.current_version().expect("version"), 0);
-        assert_eq!(engine.client_watermark("c1").expect("mark"), 0);
-
-        // Exactly at every limit is accepted; multi-byte strings count bytes, not characters.
-        let at_limit = vec![
-            ok(1, json!({"a": "1234", "b": null})),
-            ok(2, json!({"name1234": true})),
-            ok(3, json!({"a": "\u{e9}\u{e9}"})),
-        ];
-        let receipt = engine.apply_push("c1", &at_limit, NOW).expect("at limit");
-        assert_eq!(receipt.applied_count, 3);
-        let over_bytes = vec![ok(4, json!({"a": "\u{e9}\u{e9}\u{e9}"}))];
+        let receipt = engine.apply_push("c1", &push, NOW).expect("push");
+        assert_eq!((receipt.applied_count, receipt.last_mutation_id), (1, 8));
+        let refused: Vec<_> = receipt.rejections.iter().map(|r| r.mutation_id).collect();
+        assert_eq!(refused, [1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(
-            engine
-                .apply_push("c1", &over_bytes, NOW)
-                .expect_err("bytes")
-                .code(),
-            "limit_exceeded"
+            receipt.rejections[2].reason,
+            "invalid mutation: field `a` is longer than 4 bytes"
         );
+        assert!(receipt.rejections[5].row_id.len() <= 512, "bounded copy");
+        assert_eq!(engine.pull_since(0).expect("rows").len(), 1);
+
+        let retry = engine.apply_push("c1", &push, NOW).expect("retry");
+        assert_eq!(retry.rejections, receipt.rejections);
+        assert_eq!(retry.server_version, 1);
     }
 
     #[test]

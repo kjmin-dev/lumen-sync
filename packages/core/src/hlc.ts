@@ -24,7 +24,9 @@ export function hlcAfter(
   physicalNowMs: number,
   nodeId: number,
 ): HlcTimestamp {
-  if (physicalNowMs > latest.wallMs) return { wallMs: physicalNowMs, logical: 0, nodeId };
+  // Clocks travel as whole milliseconds; `performance`-based sources have fractions.
+  const now = Math.floor(physicalNowMs);
+  if (Number.isSafeInteger(now) && now > latest.wallMs) return { wallMs: now, logical: 0, nodeId };
   if (latest.logical < MAX_HLC_LOGICAL) {
     return { wallMs: latest.wallMs, logical: latest.logical + 1, nodeId };
   }

@@ -6,10 +6,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::SyncError;
 use crate::shape::Shape;
+use crate::{MutationEnvelope, SyncError};
 
-/// Longest rejection reason kept, in bytes.
+/// Longest reason, table, and row id a rejection keeps, in bytes.
 const MAX_REASON_BYTES: usize = 512;
 
 /// Who a request speaks for, as established by the host. Never taken from a frame.
@@ -103,7 +103,7 @@ pub trait Policy: Send + Sync {
     }
 }
 
-/// A mutation the policy refused, reported on the push that carried it and on every retry of it.
+/// A mutation the policy refused or the authority could not store, reported on the push that carried it and on every retry of it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Rejection {
@@ -120,9 +120,19 @@ pub(crate) fn run_hook<T>(hook: impl FnOnce() -> T) -> Result<T, SyncError> {
         .map_err(|_| SyncError::Policy("a hook panicked".to_owned()))
 }
 
-pub(crate) fn bounded_reason(mut reason: String) -> String {
-    reason.truncate(reason.floor_char_boundary(MAX_REASON_BYTES));
-    reason
+impl Rejection {
+    pub(crate) fn new(m: &MutationEnvelope, reason: String) -> Self {
+        let bounded = |mut text: String| {
+            text.truncate(text.floor_char_boundary(MAX_REASON_BYTES));
+            text
+        };
+        Self {
+            mutation_id: m.mutation_id,
+            table: bounded(m.table.clone()),
+            row_id: bounded(m.row_id.clone()),
+            reason: bounded(reason),
+        }
+    }
 }
 
 /// The scopes that could read a row and no longer can, with the version that ended it. Their

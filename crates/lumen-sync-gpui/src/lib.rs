@@ -234,10 +234,16 @@ impl SyncStore {
         self.sync(cx);
     }
 
-    /// Shows this replica's cursor to the peers in `presence.room`, and joins that room.
-    pub fn send_presence(&mut self, presence: Presence, cx: &mut Context<Self>) {
-        self.session.send_presence(&self.engine, presence);
+    /// Shows this replica's cursor to the peers in `presence.room`, and joins that room. Fails on
+    /// a presence the authority would refuse.
+    pub fn send_presence(
+        &mut self,
+        presence: Presence,
+        cx: &mut Context<Self>,
+    ) -> Result<(), SyncError> {
+        self.session.send_presence(&self.engine, presence)?;
         self.sync(cx);
+        Ok(())
     }
 
     /// Applies an authoritative page that did not come through [`connect`](Self::connect), for

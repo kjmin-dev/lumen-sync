@@ -292,7 +292,7 @@ fn two_stores_sync_through_a_real_server(cx: &mut TestAppContext) {
                 cursor_y: 2,
                 selection_id: None,
             };
-            store.send_presence(presence, cx);
+            store.send_presence(presence, cx).expect("room");
         });
         // A room's presence reaches only those who joined it before. Frames of a session are
         // handled in order, so once this write is acknowledged, `store` has joined.

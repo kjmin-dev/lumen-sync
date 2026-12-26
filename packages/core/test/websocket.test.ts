@@ -499,6 +499,57 @@ describe('WebSocketSyncClient', () => {
     client.stop();
   });
 
+  it('backs off while the authority refuses its queue, though every session gets a page', () => {
+    const engine = new SyncEngine('c1', 7);
+    engine.mutate('t', 'a', { v: 1 });
+    const client = harness(engine);
+    client.start();
+    const delays: number[] = [];
+    for (let i = 0; i < 6; i += 1) {
+      last().open();
+      last().deliver(page(1, 0));
+      // Refusals arrive as an error frame, or as a close code for a message that was not read.
+      if (i % 2 === 0) last().deliver({ kind: 'error', code: 'limit_exceeded', message: 'no' });
+      else last().drop(1009, 'message too large');
+      const before = sockets.length;
+      let waited = 0;
+      while (sockets.length === before) {
+        vi.advanceTimersByTime(10);
+        waited += 10;
+      }
+      delays.push(waited);
+    }
+    expect(delays).toEqual([50, 100, 200, 400, 500, 500]);
+
+    last().open();
+    last().deliver(page(1, 1));
+    expect(client.getSnapshot().attempt).toBe(6);
+    last().deliver({ kind: 'pong', sentAtMs: clock });
+    expect(client.getSnapshot().attempt).toBe(0);
+    client.stop();
+  });
+
+  it('sends only presence the authority accepts', () => {
+    const client = harness(new SyncEngine('c1', 7), { maxPresenceRooms: 2 });
+    client.start();
+    last().open();
+    last().take();
+    client.sendPresence({ room: 'r1', cursorX: 10.5, cursorY: -3e10, selectionId: null });
+    expect(last().take()).toMatchObject([
+      { kind: 'presence', state: { cursorX: 11, cursorY: -(2 ** 31) } },
+    ]);
+    const at = { cursorX: 0, cursorY: 0, selectionId: null };
+    expect(() => client.sendPresence({ ...at, room: 'r1', cursorX: Number.NaN })).toThrow(
+      RangeError,
+    );
+    expect(() => client.sendPresence({ ...at, room: '' })).toThrow(TypeError);
+    expect(() => client.sendPresence({ ...at, room: 'x'.repeat(257) })).toThrow(RangeError);
+    client.sendPresence({ ...at, room: 'r2' });
+    expect(() => client.sendPresence({ ...at, room: 'r3' })).toThrow(/at most 2/);
+    expect(last().take()).toHaveLength(1);
+    client.stop();
+  });
+
   it('treats undecodable or server-only frames as a broken session', () => {
     const engine = new SyncEngine('c1', 7);
     const client = harness(engine);

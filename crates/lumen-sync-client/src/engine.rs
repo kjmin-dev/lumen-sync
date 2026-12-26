@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use lumen_sync_core::{DeltaRecord, Hlc, MutationEnvelope, PullPage, Shape, SyncError};
+use lumen_sync_core::{DeltaRecord, Hlc, MutationEnvelope, PullPage, PushLimits, Shape, SyncError};
 use serde_json::{Map, Value};
 
 /// Fields of one row. Values are JSON scalars.
@@ -34,6 +34,10 @@ impl Row {
 /// A table snapshot sorted by row id. The same `Arc` is returned until the table's visible
 /// content changes, so `Arc::ptr_eq` tells a view whether it has to render again.
 pub type Rows = Arc<[Arc<Row>]>;
+
+/// Largest mutation as JSON. The authority does not read requests above its `--max-body-bytes`
+/// (default 4 MiB), so it could never refuse a larger one by itself.
+pub const MAX_MUTATION_BYTES: usize = 1024 * 1024;
 
 type Table = BTreeMap<Arc<str>, Arc<Fields>>;
 type Tables = BTreeMap<String, Table>;
@@ -89,6 +93,7 @@ struct Resync {
 #[derive(Debug)]
 pub struct SyncEngine {
     client_id: Arc<str>,
+    limits: PushLimits,
     clock: Hlc,
     base: Tables,
     projected: Tables,
@@ -113,6 +118,12 @@ impl SyncEngine {
     /// `node_id` must differ between replicas: it breaks ties between equal clocks.
     pub fn new(client_id: impl Into<Arc<str>>, node_id: u32) -> Result<Self, SyncError> {
         let client_id = client_id.into();
+        let max = PushLimits::default().max_identifier_bytes;
+        if client_id.len() > max {
+            return Err(SyncError::LimitExceeded(format!(
+                "client_id is longer than {max} bytes"
+            )));
+        }
         if client_id.is_empty() {
             return Err(SyncError::InvalidPush(
                 "client_id must not be empty".to_owned(),
@@ -120,6 +131,7 @@ impl SyncEngine {
         }
         Ok(Self {
             client_id,
+            limits: PushLimits::default(),
             clock: Hlc::new(0, 0, node_id),
             base: Tables::new(),
             projected: Tables::new(),
@@ -139,6 +151,12 @@ impl SyncEngine {
             snapshots: HashMap::new(),
             dirty: BTreeSet::new(),
         })
+    }
+
+    /// Replaces the default limits, for an authority that was given others.
+    pub const fn with_limits(mut self, limits: PushLimits) -> Self {
+        self.limits = limits;
+        self
     }
 
     /// An engine with a random 128-bit client id and a random node id.
@@ -242,8 +260,8 @@ impl SyncEngine {
 
     /// Writes `patch` to the row (`None` deletes it) and queues it for the authority.
     ///
-    /// Values the authority would refuse (anything but JSON scalars) are rejected here: a queued
-    /// mutation it cannot accept would block every later one.
+    /// Refused here, changing nothing, when the authority would refuse it
+    /// ([`MutationEnvelope::violation`]) or could not even receive it ([`MAX_MUTATION_BYTES`]).
     pub fn mutate(
         &mut self,
         table: &str,
@@ -251,27 +269,24 @@ impl SyncEngine {
         patch: Option<Fields>,
         now_ms: u64,
     ) -> Result<MutationEnvelope, SyncError> {
-        if table.is_empty() || row_id.is_empty() {
-            return Err(SyncError::InvalidPush(
-                "table and row_id must not be empty".to_owned(),
-            ));
-        }
-        if let Some(fields) = &patch
-            && fields.values().any(|v| v.is_array() || v.is_object())
-        {
-            return Err(SyncError::InvalidPush(
-                "patch values must be string, number, boolean, or null".to_owned(),
-            ));
-        }
-        self.clock = self.clock.tick_local(now_ms);
+        let clock = self.clock.tick_local(now_ms);
         let mutation = MutationEnvelope {
             client_id: self.client_id.to_string(),
             mutation_id: self.next_mutation_id,
             table: table.to_owned(),
             row_id: row_id.to_owned(),
-            hlc: self.clock.clone(),
+            hlc: clock.clone(),
             patch: patch.map(Value::Object),
         };
+        if let Some(violation) = mutation.violation(&self.limits) {
+            return Err(SyncError::InvalidPush(violation));
+        }
+        if mutation_bytes(&mutation) > MAX_MUTATION_BYTES {
+            return Err(SyncError::LimitExceeded(format!(
+                "the mutation is longer than {MAX_MUTATION_BYTES} bytes as JSON"
+            )));
+        }
+        self.clock = clock;
         self.next_mutation_id += 1;
         apply_patch(&mut self.projected, &mutation);
         self.dirty.insert(table.to_owned());
@@ -470,6 +485,11 @@ impl SyncEngine {
         }
         self.dirty.extend(tables);
     }
+}
+
+/// JSON size of a mutation, as a push frame carries it.
+pub(crate) fn mutation_bytes(mutation: &MutationEnvelope) -> usize {
+    serde_json::to_vec(mutation).map_or(usize::MAX, |json| json.len())
 }
 
 /// Records after `since`, in ascending version order.

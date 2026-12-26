@@ -15,6 +15,7 @@ import {
   absentRowState,
   applyDelete,
   applyUpsert,
+  contentViolation,
   generateAuthorityId,
   isRowDeleted,
   observeRemoteHlc,
@@ -264,11 +265,12 @@ export function visibleRecords(
 }
 
 /**
- * Runs the policy and, unless it rejects, merges the mutation into `row`. `version` is the one the
+ * Checks the mutation, runs the policy, and, unless either refuses it, merges the mutation into `row`. `version` is the one the
  * row takes if it changes.
  */
 export function applyMutation(
   policy: SyncPolicy | null,
+  limits: PushLimits,
   principal: Principal,
   m: PendingMutation,
   row: StoredRowState,
@@ -276,6 +278,10 @@ export function applyMutation(
 ): { readonly changed: boolean; readonly rejection: MutationRejection | null } {
   const { table, rowId } = m;
   const { state } = row;
+  const violation = contentViolation(m, limits);
+  if (violation !== null) {
+    return { changed: false, rejection: rejectionOf(m, `invalid mutation: ${violation}`) };
+  }
   const decision = decide(policy, principal, {
     table,
     rowId,
@@ -424,7 +430,14 @@ export class SqliteAuthority {
           firstVersion: null,
           left: {},
         };
-        const merged = applyMutation(this.policy, principal, m, row, serverVersion + 1);
+        const merged = applyMutation(
+          this.policy,
+          this.limits,
+          principal,
+          m,
+          row,
+          serverVersion + 1,
+        );
         if (merged.rejection) {
           client.rejections.push(merged.rejection);
           rejections.push(merged.rejection);

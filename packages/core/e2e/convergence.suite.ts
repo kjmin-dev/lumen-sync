@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
   compareHlc,
+  DEFAULT_MUTATION_LIMITS,
   HttpSyncTransport,
+  type MutationRejection,
   type PendingMutation,
   type PushReceipt,
   type RowFields,
@@ -187,6 +189,36 @@ export function registerConvergenceSuite(hostName: string, getAuthorityUrl: () =
       const expected = [{ id: 't1', title: 'renamed by A', done: true }];
       expect(a.queryTable(tasks)).toEqual(expected);
       expect(b.queryTable(tasks)).toEqual(expected);
+    });
+
+    it('delivers a queue around a mutation the authority cannot store', async () => {
+      // Limits looser than the authority's stand in for a client that does not check at all.
+      const limits = { ...DEFAULT_MUTATION_LIMITS, maxValueBytes: 200_000 };
+      const a = new SyncEngine(`loose-${process.pid}-${Date.now()}`, 77, 60_000, limits);
+      const notes = table('refused');
+      const rejected: MutationRejection[] = [];
+      a.onRejected((rejection) => rejected.push(rejection));
+      a.mutate(notes, 'n1', { body: 'before 😀'.slice(0, 8) });
+      a.mutate(notes, 'n2', { body: 'x'.repeat(70_000) });
+      a.mutate(notes, 'n3', { body: 'behind' });
+      await syncOnce(a, transport());
+      expect(a.getStatus().pendingCount).toBe(0);
+      expect(rejected).toMatchObject([
+        { mutationId: 2, reason: expect.stringContaining('longer than 65536 bytes') },
+      ]);
+      expect(a.queryTable(notes)).toEqual([
+        { id: 'n1', body: 'before \ufffd' },
+        { id: 'n3', body: 'behind' },
+      ]);
+    });
+
+    it('drains a queue larger than one request', async () => {
+      const a = replica('heavy');
+      const notes = table('heavy');
+      for (let i = 0; i < 80; i += 1) a.mutate(notes, `n${i}`, { body: 'x'.repeat(60_000) });
+      await syncOnce(a, transport());
+      expect(a.getStatus().pendingCount).toBe(0);
+      expect(a.queryTable(notes)).toHaveLength(80);
     });
 
     it('reports rejected pushes with stable error codes and no side effects', async () => {

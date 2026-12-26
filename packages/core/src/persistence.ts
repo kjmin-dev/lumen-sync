@@ -6,6 +6,7 @@ import {
   type StoredRow,
   SyncEngine,
 } from './engine.js';
+import type { MutationLimits } from './limits.js';
 
 /**
  * Durable home of one replica (`docs/design.md` §6). `write` must apply its changes atomically
@@ -125,6 +126,8 @@ export interface OpenReplicaOptions {
   /** HLC node id for a replica that was never saved. Defaults to a random 32-bit id. */
   readonly nodeId?: number;
   readonly maxDriftMs?: number;
+  /** Defaults to `DEFAULT_MUTATION_LIMITS`; see `SyncEngine.mutate`. */
+  readonly limits?: MutationLimits;
   /** Delay before a failed write is retried as one full rewrite. Defaults to 1 s. */
   readonly retryMs?: number;
 }
@@ -179,11 +182,12 @@ export class PersistedReplica {
   ): Promise<PersistedReplica> {
     const saved = await store.load();
     const engine = saved
-      ? SyncEngine.restore(saved, options.maxDriftMs)
+      ? SyncEngine.restore(saved, options.maxDriftMs, options.limits)
       : new SyncEngine(
           (options.createClientId ?? (() => globalThis.crypto.randomUUID()))(),
           options.nodeId ?? randomNodeId(),
           options.maxDriftMs,
+          options.limits,
         );
     const replica = new PersistedReplica(store, engine, saved !== null, options.retryMs ?? 1_000);
     replica.detach = engine.persistTo(replica.enqueue, { full: saved === null });
