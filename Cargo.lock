@@ -2079,7 +2079,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-sync-client"
-version = "0.1.0"
+version = "0.1.0-alpha.0"
 dependencies = [
  "futures-util",
  "getrandom 0.4.3",
@@ -2094,7 +2094,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-sync-core"
-version = "0.1.0"
+version = "0.1.0-alpha.0"
 dependencies = [
  "rusqlite",
  "serde",
@@ -2105,7 +2105,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-sync-gpui"
-version = "0.1.0"
+version = "0.1.0-alpha.0"
 dependencies = [
  "gpui-pre",
  "lumen-sync-client",
@@ -2117,7 +2117,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-sync-server"
-version = "0.1.0"
+version = "0.1.0-alpha.0"
 dependencies = [
  "clap",
  "flate2",

@@ -1,0 +1,21 @@
+{
+  "$schema": "https://unpkg.com/@changesets/config@3/schema.json",
+  "changelog": "@changesets/cli/changelog",
+  "commit": false,
+  "fixed": [
+    [
+      "@lumen-sync/core",
+      "@lumen-sync/edge",
+      "@lumen-sync/opfs",
+      "@lumen-sync/react",
+      "@lumen-sync/solid",
+      "@lumen-sync/svelte",
+      "@lumen-sync/vue"
+    ]
+  ],
+  "linked": [],
+  "access": "public",
+  "baseBranch": "main",
+  "updateInternalDependencies": "patch",
+  "ignore": ["@lumen-sync/console"]
+}

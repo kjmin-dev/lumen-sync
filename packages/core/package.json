@@ -1,10 +1,26 @@
 {
   "name": "@lumen-sync/core",
-  "version": "0.1.0",
+  "version": "0.1.0-alpha.0",
   "description": "Optimistic mutator store, authoritative rebase state machine, HLC clock, and binary presence room for Lumen Sync.",
+  "keywords": [
+    "local-first",
+    "offline-first",
+    "optimistic-ui",
+    "sync",
+    "sync-engine"
+  ],
+  "homepage": "https://github.com/kjmin-dev/lumen-sync/tree/main/packages/core#readme",
+  "bugs": "https://github.com/kjmin-dev/lumen-sync/issues",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kjmin-dev/lumen-sync.git",
+    "directory": "packages/core"
+  },
   "files": [
-    "dist"
+    "dist",
+    "src",
+    "CHANGELOG.md"
   ],
   "type": "module",
   "main": "./dist/index.js",
@@ -13,7 +29,11 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
-    }
+    },
+    "./package.json": "./package.json"
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "scripts": {
     "build": "tsrs -p tsconfig.build.json",

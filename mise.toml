@@ -33,7 +33,7 @@ description = "Validate GitHub Actions workflows with actionlint"
 run = "actionlint"
 
 [tasks."check:js"]
-description = "Format-check, lint, type-check, test, and build TypeScript packages and console"
+description = "Format-check, lint, type-check, test, and build TypeScript packages and console, and check what npm would receive"
 depends = ["install"]
 run = [
   "pnpm exec oxfmt --check",
@@ -41,6 +41,7 @@ run = [
   "pnpm --recursive --if-present run build",
   "pnpm --recursive --if-present run typecheck",
   "pnpm exec vitest run",
+  "node scripts/release.mjs check",
 ]
 
 [tasks."check:rust"]

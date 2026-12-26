@@ -18,6 +18,7 @@
 | `apps/console`                                      | `@lumen-sync/console`: split-screen network partition and rebase playground                                                                    |
 | `fixtures/wire`                                     | Byte-exact `LS` frames checked by both the Rust and TypeScript codecs                                                                          |
 | `fixtures/shapes.json`                              | Shape conditions and the rows they match, evaluated in both languages                                                                          |
+| `scripts/release.mjs`                               | Release checks and publishing, driven by `.changeset` and `release.yml`; see `docs/releasing.md`                                               |
 | `docs/design.md`                                    | Canonical consistency model, wire protocol, and authority storage rules                                                                        |
 
 ## Engineering invariants

@@ -1,0 +1,122 @@
+name: Release
+
+# Publishes what `main` holds and npm or GitHub does not have yet: see docs/releasing.md.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  MISE_AUTO_INSTALL: 'false'
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      publish: ${{ steps.plan.outputs.publish }}
+      release: ${{ steps.plan.outputs.release }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+        with:
+          install_args: node
+      # Asks npm and GitHub what is missing; needs no dependencies.
+      - id: plan
+        run: node scripts/release.mjs plan
+        env:
+          NPM_PUBLISH: ${{ vars.NPM_PUBLISH }}
+
+  npm:
+    name: Publish to npm
+    needs: plan
+    # Off until npm trusts this workflow: the repository variable NPM_PUBLISH turns it on.
+    if: needs.plan.outputs.publish == 'true' && vars.NPM_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/@lumen-sync/core/v/${{ needs.plan.outputs.version }}
+    permissions:
+      contents: read
+      id-token: write # npm trusted publishing and provenance
+    steps:
+      - uses: actions/checkout@v7
+      # No caches: nothing that another workflow wrote ends up in a release.
+      - uses: jdx/mise-action@v5
+        with:
+          install_args: node pnpm
+          cache: false
+      - run: mise run check:js
+      - run: node scripts/release.mjs publish
+
+  server:
+    name: Server for ${{ matrix.target }}
+    needs: plan
+    # Only for versions that npm has, or that the job above is about to publish.
+    if: >-
+      needs.plan.outputs.release == 'true' &&
+      (needs.plan.outputs.publish != 'true' || vars.NPM_PUBLISH == 'true')
+    strategy:
+      matrix:
+        include:
+          # The oldest supported Ubuntu, for a binary that also runs on older distributions.
+          - { target: x86_64-unknown-linux-gnu, runner: ubuntu-22.04 }
+          - { target: aarch64-unknown-linux-gnu, runner: ubuntu-22.04-arm }
+          - { target: aarch64-apple-darwin, runner: macos-latest }
+    runs-on: ${{ matrix.runner }}
+    env:
+      ARCHIVE: lumen-sync-server-v${{ needs.plan.outputs.version }}-${{ matrix.target }}.tar.gz
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+        with:
+          install_args: rust
+          cache: false
+      - run: cargo build --release --locked -p lumen-sync-server
+      - run: target/release/lumen-sync-server --version
+      - run: tar -czf "$ARCHIVE" LICENSE -C target/release lumen-sync-server
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
+
+  github:
+    name: Tag and GitHub release
+    needs: [plan, npm, server]
+    # Skipped jobs are fine (npm may already have the version), failed ones are not.
+    if: >-
+      !cancelled() && needs.server.result == 'success' &&
+      (needs.npm.result == 'success' || needs.npm.result == 'skipped')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+        with:
+          install_args: node
+          cache: false
+      - uses: actions/download-artifact@v8
+        with:
+          path: archives
+          merge-multiple: true
+      - run: sha256sum -- *.tar.gz | tee SHA256SUMS
+        working-directory: archives
+      - run: |
+          node scripts/release.mjs notes > notes.md
+          flags=()
+          if [[ "$VERSION" == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "v$VERSION" archives/* --target "$GITHUB_SHA" \
+            --title "v$VERSION" --notes-file notes.md "${flags[@]}"
