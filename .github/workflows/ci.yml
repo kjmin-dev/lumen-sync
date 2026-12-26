@@ -15,6 +15,10 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   MISE_AUTO_INSTALL: 'false'
+  # Debug info takes time to compile and to cache. Panics name the file and line without it.
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  # Pull requests read the caches of `main`. Copies of their own would only push those out.
+  SAVE_CACHE: ${{ github.ref == 'refs/heads/main' }}
 
 jobs:
   docs-and-workflows:
@@ -25,6 +29,7 @@ jobs:
       - uses: jdx/mise-action@v5
         with:
           install_args: node actionlint shellcheck
+          cache_save: ${{ env.SAVE_CACHE }}
       - run: mise run check:docs
       - run: mise run check:workflows
 
@@ -36,6 +41,7 @@ jobs:
       - uses: jdx/mise-action@v5
         with:
           install_args: node pnpm
+          cache_save: ${{ env.SAVE_CACHE }}
       - run: mise run check:js
 
   rust:
@@ -43,22 +49,44 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      # Downloading and unpacking the pinned toolchain takes longer than restoring it.
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.rustup/toolchains
+            !~/.rustup/toolchains/stable-*
+          key: rust-toolchain-${{ runner.os }}-${{ hashFiles('mise.toml') }}
       - uses: jdx/mise-action@v5
         with:
           install_args: rust
+          cache_save: ${{ env.SAVE_CACHE }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ env.SAVE_CACHE }}
       - run: mise run check:rust
 
   e2e:
-    name: TypeScript ↔ Rust end-to-end
+    name: End-to-end (${{ matrix.suites }})
+    strategy:
+      matrix:
+        # The suites run one after another within a job, since some measure latency.
+        suites: [packages/core, packages/edge packages/opfs]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      # Downloading and unpacking the pinned toolchain takes longer than restoring it.
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.rustup/toolchains
+            !~/.rustup/toolchains/stable-*
+          key: rust-toolchain-${{ runner.os }}-${{ hashFiles('mise.toml') }}
       - uses: jdx/mise-action@v5
         with:
           install_args: rust node pnpm
+          cache_save: ${{ env.SAVE_CACHE }}
       - uses: Swatinem/rust-cache@v2
-      - run: mise run install
-      # System libraries for headless Chromium (the OPFS persistence suite).
-      - run: pnpm --filter @lumen-sync/opfs exec playwright install-deps chromium
-      - run: mise run check:e2e
+        with:
+          save-if: ${{ env.SAVE_CACHE }}
+      # The runner has the system libraries that headless Chromium needs.
+      - run: mise run check:e2e ${{ matrix.suites }}

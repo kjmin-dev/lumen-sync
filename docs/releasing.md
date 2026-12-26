@@ -11,9 +11,11 @@ Seven npm packages and the `lumen-sync-server` binaries share one version. The R
 
 1. Pull requests that change a package add a changeset: `pnpm changeset` asks for the bump and a changelog line.
 2. On a branch, `pnpm version-packages` turns the changesets into a version and changelogs, for npm and Cargo alike. Open a pull request with the result.
-3. Merging it starts the **Release** workflow. It compares `main` with npm and GitHub, publishes the missing packages, builds the server, and creates the tag and the GitHub release with the changelogs as notes.
+3. Merging it starts the **Release** workflow. It compares `main` with npm and GitHub, publishes the missing packages, builds the server for Linux, and creates the tag and the GitHub release with the changelogs as notes.
 
-The workflow does nothing while changesets are waiting. After a failure, run it again by hand (`gh workflow run release.yml`): it skips what is already published.
+The macOS server follows a few minutes later. Runners for macOS are sometimes scarce, so a workflow of its own, **Release for macOS**, builds it once the release exists and adds it there. If it was cancelled for lack of a runner, start it again: `gh workflow run release-macos.yml --ref v0.1.0`.
+
+The Release workflow does nothing while changesets are waiting. After a failure, run it again by hand (`gh workflow run release.yml`): it skips what is already published.
 
 `pnpm release:check` packs every package and looks for what would break for its users: missing files, source maps without sources, unresolved `workspace:` ranges, and packages that Node cannot import. CI runs it on every pull request.
 

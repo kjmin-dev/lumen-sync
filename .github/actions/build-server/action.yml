@@ -1,0 +1,40 @@
+name: Build lumen-sync-server
+description: Builds the server for this runner and packs it as a release archive
+
+inputs:
+  version:
+    description: The version that is released, without a leading v
+    required: true
+  target:
+    description: The Rust target triple of this runner
+    required: true
+
+outputs:
+  archive:
+    description: File name of the archive
+    value: ${{ steps.pack.outputs.archive }}
+
+runs:
+  using: composite
+  steps:
+    # No caches: nothing that another workflow wrote ends up in a release.
+    - uses: jdx/mise-action@v5
+      with:
+        install_args: rust
+        cache: false
+    - run: cargo build --release --locked -p lumen-sync-server
+      shell: bash
+    - id: pack
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+        TARGET: ${{ inputs.target }}
+      run: |
+        built=$(target/release/lumen-sync-server --version)
+        if [[ "$built" != "lumen-sync-server $VERSION" ]]; then
+          echo "::error::expected version $VERSION, built: $built"
+          exit 1
+        fi
+        archive="lumen-sync-server-v$VERSION-$TARGET.tar.gz"
+        tar -czf "$archive" LICENSE -C target/release lumen-sync-server
+        echo "archive=$archive" >> "$GITHUB_OUTPUT"
