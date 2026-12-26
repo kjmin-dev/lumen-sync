@@ -140,12 +140,15 @@ export function registerWebSocketSuite(
         const resets = await round(0, 0);
         expect(resets).toBe(50);
 
+        // The session after the last reset: until its close event arrives, the old one looks ready.
         await until(
-          () => replica.getStatus().pendingCount === 0 && ready(client),
+          () =>
+            client.getSnapshot().sessions > 50 &&
+            replica.getStatus().pendingCount === 0 &&
+            ready(client),
           'every mutation retired',
           30_000,
         );
-        expect(client.getSnapshot().sessions).toBeGreaterThanOrEqual(51);
 
         const rows = await authorityRows(notes);
         expect(rows).toHaveLength(500);
