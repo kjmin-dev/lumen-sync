@@ -1,6 +1,7 @@
 name: Docs
 
-# Deploys apps/docs to Cloudflare. It does nothing until it is set up; see apps/docs/README.md.
+# Deploys apps/docs to Cloudflare. It does nothing until it is set up; see apps/docs/README.md,
+# which also has the command to deploy by hand.
 #
 # The token can replace any Worker in the account, and this repository is public. So nothing here
 # runs for pull requests, and the job that holds the token runs no code of the build: it installs
@@ -27,7 +28,6 @@ permissions:
 
 env:
   MISE_AUTO_INSTALL: 'false'
-  DOCS_SITE: https://lumen-sync.studiocyf.app
 
 jobs:
   build:

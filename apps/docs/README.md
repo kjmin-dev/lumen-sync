@@ -1,6 +1,6 @@
 # Documentation site
 
-An [Astro Starlight](https://starlight.astro.build) site made from the guides in [`docs`](../../docs).
+<https://lumen-sync.studiocyf.app>, an [Astro Starlight](https://starlight.astro.build) site made from the guides in [`docs`](../../docs).
 
 ```sh
 pnpm dev:docs         # http://localhost:4321
@@ -13,11 +13,16 @@ mise run check:site   # build it, then check its links and files
 
 ## Deploying
 
-The **Docs** workflow puts the site on Cloudflare Workers, at the address in `wrangler.jsonc`. It needs to be set up once:
+The site is on Cloudflare Workers. With `wrangler login` done for the account that has the domain:
+
+```sh
+mise run check:site && pnpm deploy:docs
+```
+
+The **Docs** workflow can do this for every change of `main` instead. It needs to be set up once:
 
 1. In Cloudflare, create an API token from the template _Edit Cloudflare Workers_. Limit it to the account and to the zone of the address.
 2. On GitHub, create the environment `cloudflare`, allow it for the branch `main` only, and give it the secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`.
-3. Run the workflow: `gh workflow run docs.yml`.
-4. To deploy every change of `main` from then on: `gh variable set DOCS_DEPLOY --body true`.
+3. Turn it on: `gh variable set DOCS_DEPLOY --body true`.
 
-The address also appears in `.github/workflows/docs.yml`. Change both together.
+The address is in `astro.config.mjs`, `wrangler.jsonc`, and `.github/workflows/docs.yml`. Change them together.

@@ -4,9 +4,8 @@ import { defineConfig } from 'astro/config';
 import starlightLlmsTxt from 'starlight-llms-txt';
 import { GUIDES } from './scripts/generate.mjs';
 
-// The public address. Canonical links, the sitemap, and llms.txt are built from it, so a
-// deployment sets DOCS_SITE. Without it they point at the local preview server.
-const site = process.env['DOCS_SITE'] || 'http://localhost:4321';
+// The public address, as in wrangler.jsonc. Canonical links, the sitemap, and llms.txt contain it.
+const site = 'https://lumen-sync.studiocyf.app';
 
 export default defineConfig({
   site,
