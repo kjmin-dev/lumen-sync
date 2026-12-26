@@ -16,10 +16,15 @@ Lumen Sync gives web and native clients instant optimistic writes, offline mutat
 | -------------------------- | -------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
 | `crates/lumen-sync-core`   | Rust 1.100, SQLite WAL                             | Bounded `Hlc`, `LS` binary wire codec, and `SqliteAuthorityEngine` with per-client idempotency watermarks         |
 | `crates/lumen-sync-server` | Rust 1.100, Hyper, Tokio                           | Standalone sync server (`lumen-sync-server`): `POST /v1/sync`, the `GET /v1/ws` live session, and `/healthz`      |
+| `crates/lumen-sync-client` | Rust 1.100, Tokio, rustls                          | Native replica: optimistic `SyncEngine`, the WebSocket session as a testable state machine, and its socket thread |
+| `crates/lumen-sync-gpui`   | Rust 1.100, GPUI                                   | `SyncStore` and `Query` entities for `@xds` and other GPUI desktop apps                                           |
 | `packages/core`            | TypeScript 7.1 (`tsrs`)                            | `@lumen-sync/core` optimistic `SyncEngine`, rebase projection, `PresenceRoom`, HTTP and WebSocket transports      |
 | `packages/edge`            | Cloudflare Workers, Durable Objects SQLite, D1     | `@lumen-sync/edge` `EdgeSyncCoordinator` with hibernation-safe WebSocket presence and stateless `D1Authority`     |
 | `packages/opfs`            | SQLite WASM, OPFS, Web Workers                     | `@lumen-sync/opfs` browser persistence: replicas and their offline queues survive tab closes and reloads          |
 | `packages/react`           | React 19, TypeScript 7.1                           | `@lumen-sync/react` bindings (`SyncProvider`, `useQuery`, `useMutate`, `useSyncStatus`, `useConnection`)          |
+| `packages/solid`           | Solid 2, TypeScript 7.1                            | `@lumen-sync/solid`: the same API as accessors                                                                    |
+| `packages/vue`             | Vue 3.5, TypeScript 7.1                            | `@lumen-sync/vue`: the same API as shallow refs (`provideSyncEngine`)                                             |
+| `packages/svelte`          | Svelte 5, TypeScript 7.1                           | `@lumen-sync/svelte`: the same API as `{ current }` values (`provideSyncEngine`)                                  |
 | `apps/console`             | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core` | Split-screen chaos playground demonstrating network partition, concurrent offline edits, and authoritative rebase |
 
 ## Quickstart
@@ -74,6 +79,34 @@ live.start();
 live.sendPresence({ room: 'board-1', cursorX: 120, cursorY: 48, selectionId: 'iss-1' });
 live.activePeers(); // other replicas in 'board-1'
 ```
+
+## Framework bindings
+
+React, Solid, Vue, and Svelte share one API: `useQuery`, `useMutate`, `useSyncStatus`, `useConnection`, and `useSyncEngine` below a provider. A component reading `tasks` does not render again when another table is written, when the replica's status changes, or when the authority confirms rows it already shows. One [shared test suite](packages/core/test/bindings.suite.ts) holds all four to that.
+
+| Framework | Provide the engine                                                  | Read rows                                        |
+| --------- | ------------------------------------------------------------------- | ------------------------------------------------ |
+| React 19  | `<SyncProvider engine={engine}>`                                    | `const rows = useQuery('tasks')`                 |
+| Solid 2   | `<SyncProvider engine={engine}>`                                    | `const rows = useQuery('tasks')`, `rows()`       |
+| Vue 3.5   | `provideSyncEngine(engine)` or `app.provide(syncEngineKey, engine)` | `const rows = useQuery('tasks')`, `rows.value`   |
+| Svelte 5  | `provideSyncEngine(engine)`                                         | `const rows = useQuery('tasks')`, `rows.current` |
+
+Solid, Vue, and Svelte also accept a reactive table name: an accessor, a ref or getter, and a function. The provider's engine is read once there; remount the subtree under a new key to swap it.
+
+### GPUI desktop apps
+
+`lumen-sync-gpui` gives views one entity per table, which notifies only when that table's rows changed:
+
+```rust
+let engine = SyncEngine::with_random_identity()?;
+let store = cx.new(|cx| SyncStore::new(engine, cx));
+store.update(cx, |store, cx| store.connect(Endpoint::new("wss://sync.example/v1/ws"), cx))?;
+
+let tasks = store.update(cx, |store, cx| store.query("tasks", cx));
+cx.observe(&tasks, |_, _, cx| cx.notify()).detach(); // in a view; render tasks.read(cx).rows()
+```
+
+The native replica lives in memory: mutations still queued when the app quits are lost. GPUI has no stable release, so the crate pins the exact version `gpui-kit` 0.9 (and `@xds`) uses.
 
 ## Persistence
 
