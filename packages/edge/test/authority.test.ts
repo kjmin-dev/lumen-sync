@@ -3,9 +3,10 @@ import {
   MAX_HLC_LOGICAL,
   type PendingMutation,
   type RowFields,
+  type Shape,
 } from '@lumen-sync/core';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { SCHEMA_VERSION, SqliteAuthority } from '../src/authority.js';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { pullQuery, SCHEMA_VERSION, type SharedPages, SqliteAuthority } from '../src/authority.js';
 import {
   authorized,
   corsAllowOrigin,
@@ -15,6 +16,7 @@ import {
 } from '../src/config.js';
 import { D1Authority } from '../src/d1.js';
 import { EdgeAuthorityError } from '../src/errors.js';
+import { ANONYMOUS } from '../src/policy.js';
 import { type RunningEdgeHost, startEdgeMiniflare } from './bundle.js';
 import { createNodeSqlStorage } from './node-storage.js';
 
@@ -255,13 +257,13 @@ describe('SqliteAuthority (DO SQLite semantics)', () => {
       null,
       2_000,
     );
-    expect(auth.hasTombstones()).toBe(true);
+    expect(auth.oldestTombstoneMs()).toBe(2_000);
 
     const compacted = auth.compactTombstones(2_500);
     expect(compacted.purged).toBe(1);
     expect(compacted.compactedThrough).toBe(3);
     expect(compacted.purgeFloor).toEqual(hlc(1_005, 0, 2));
-    expect(auth.hasTombstones()).toBe(false);
+    expect(auth.oldestTombstoneMs()).toBeNull();
 
     // An upsert older than the purge floor on an absent row is ignored (no version bump),
     // while its mutation id is still accepted.
@@ -356,6 +358,52 @@ describe('EdgeConfig validation and guards', () => {
     expect(() => validateConfig({ ...config, corsOrigins: ['https://app.example/path'] })).toThrow(
       RangeError,
     );
+  });
+});
+
+function shapeOf(count: number): Shape {
+  return { tables: Array.from({ length: count }, (_, i) => ({ table: `t${i}`, where: [] })) };
+}
+
+describe('pull queries', () => {
+  it.each([
+    [1, 'idx_sync_rows_table', false],
+    [5, 'idx_sync_rows_table', true],
+    // More than the runtime merges, and more than it takes parameters for.
+    [6, 'idx_sync_rows_version', false],
+    [200, 'idx_sync_rows_version', false],
+  ])('read %i tables through %s without sorting', (count, index, merged) => {
+    const { storage, db } = createNodeSqlStorage();
+    expect(new SqliteAuthority(storage).currentVersion()).toBe(0);
+    for (const since of [0, 7]) {
+      const { sql, params } = pullQuery(since, since, shapeOf(count), 10);
+      expect(params.length).toBeLessThanOrEqual(100);
+      const steps = db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params);
+      const plan = steps.map((step) => String(step['detail']));
+      const reads = plan.filter((step) => step.includes('sync_rows'));
+      expect(reads).toHaveLength(merged ? count : 1);
+      for (const step of reads) expect(step).toContain(`USING INDEX ${index}`);
+      expect(plan.join()).not.toContain('TEMP B-TREE');
+    }
+  });
+
+  it('are shared by peers that see the same rows, but not their watermarks', () => {
+    const { storage } = createNodeSqlStorage();
+    const auth = new SqliteAuthority(storage);
+    auth.applyPush('a', [mutation('a', 1, 'r1', hlc(1_000, 0, 2), { v: 1 })], null, 2_000);
+    const iterate = vi.spyOn(storage, 'iterate');
+    const shared: SharedPages = new Map();
+    const pull = (client: string, since: number, shape: Shape | null = null) =>
+      auth.pull(client, since, 10, shape, ANONYMOUS, 2_000, shared);
+    const own = pull('a', 0);
+    const peer = pull('b', 0);
+    expect(iterate).toHaveBeenCalledOnce();
+    expect([own.lastMutationId, peer.lastMutationId]).toEqual([1, 0]);
+    expect(peer.records).toEqual(own.records);
+    expect(peer).toEqual(auth.pull('b', 0, 10, null, ANONYMOUS, 2_000));
+
+    expect(pull('b', 1).records).toEqual([]);
+    expect(pull('b', 0, shapeOf(1)).records).toEqual([]);
   });
 });
 

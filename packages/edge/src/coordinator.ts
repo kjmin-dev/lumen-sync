@@ -15,6 +15,7 @@ import {
 import {
   type CompactionResult,
   fromDurableObjectStorage,
+  type SharedPages,
   SqliteAuthority,
   type WsSessionAttachment,
 } from './authority.js';
@@ -354,9 +355,7 @@ export class EdgeSyncCoordinator extends DurableObject<EdgeEnv> implements SyncT
     if (this.config.tombstoneRetentionMs === null) return;
     const authority = this.getAuthority();
     authority.compactTombstones(Date.now() - this.config.tombstoneRetentionMs);
-    if (authority.hasTombstones()) {
-      await this.ctx.storage.setAlarm(Date.now() + this.config.compactionIntervalMs);
-    }
+    await this.maybeScheduleCompaction();
   }
 
   private async route(request: Request): Promise<Response> {
@@ -402,7 +401,7 @@ export class EdgeSyncCoordinator extends DurableObject<EdgeEnv> implements SyncT
     const bytes = await readBinaryRequestBody(request, this.config.maxBodyBytes);
     const frame = decodeFrame(bytes);
     const reply = await this.exchangeHttpFrame(frame, principal);
-    return binaryResponse(encodeFrame(reply));
+    return binaryResponse(encodeFrame(reply), request.headers);
   }
 
   private async exchangeHttpFrame(frame: SyncFrame, principal: Principal): Promise<SyncFrame> {
@@ -545,7 +544,12 @@ export class EdgeSyncCoordinator extends DurableObject<EdgeEnv> implements SyncT
    * sockets report no backpressure: sending a long catch-up at once would buffer all of it in the
    * coordinator's 128 MiB, and hold up every other session meanwhile.
    */
-  private streamDeltas(ws: WebSocket, state: WsSessionAttachment, force: boolean): void {
+  private streamDeltas(
+    ws: WebSocket,
+    state: WsSessionAttachment,
+    force: boolean,
+    shared: SharedPages | null = null,
+  ): void {
     if (state.clientId === null || state.cursor === null) return;
     const authority = this.getAuthority();
     let page: ReturnType<SqliteAuthority['pull']>;
@@ -556,6 +560,8 @@ export class EdgeSyncCoordinator extends DurableObject<EdgeEnv> implements SyncT
         this.config.maxPullRecords,
         state.shape,
         state.principal,
+        Date.now(),
+        shared,
       );
     } catch (error: unknown) {
       state.cursor = null;
@@ -590,11 +596,13 @@ export class EdgeSyncCoordinator extends DurableObject<EdgeEnv> implements SyncT
   }
 
   private broadcastDeltas(exclude: WebSocket | null): void {
+    // Peers that are caught up and see the same rows get the same page, so it is read once.
+    const shared: SharedPages = new Map();
     for (const peer of this.ctx.getWebSockets()) {
       if (peer === exclude) continue;
       const peerState = readAttachment(peer);
       if (peerState.clientId !== null && peerState.cursor !== null) {
-        this.streamDeltas(peer, peerState, false);
+        this.streamDeltas(peer, peerState, false, shared);
       }
     }
   }
@@ -647,12 +655,20 @@ export class EdgeSyncCoordinator extends DurableObject<EdgeEnv> implements SyncT
     safeClose(ws, code, 'protocol violation');
   }
 
+  /**
+   * Sets the alarm for when the oldest tombstone expires, and at least a compaction interval from
+   * now. Waking any earlier would find nothing to purge.
+   */
   private async maybeScheduleCompaction(): Promise<void> {
-    if (this.config.tombstoneRetentionMs === null) return;
-    if (!this.getAuthority().hasTombstones()) return;
+    const { tombstoneRetentionMs, compactionIntervalMs } = this.config;
+    if (tombstoneRetentionMs === null) return;
+    const oldest = this.getAuthority().oldestTombstoneMs();
+    if (oldest === null) return;
+    // Compaction purges what was committed before its cutoff, hence the extra millisecond.
+    const expiry = oldest + tombstoneRetentionMs + 1;
+    const due = Math.max(Date.now() + compactionIntervalMs, expiry);
     const existing = await this.ctx.storage.getAlarm();
-    if (existing === null) {
-      await this.ctx.storage.setAlarm(Date.now() + this.config.compactionIntervalMs);
-    }
+    // A later alarm was set under a longer retention.
+    if (existing === null || existing > due) await this.ctx.storage.setAlarm(due);
   }
 }

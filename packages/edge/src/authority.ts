@@ -51,20 +51,36 @@ import {
 } from './policy.js';
 
 /** Schema version stored in `sync_meta.schema_version` (DO SQLite forbids `PRAGMA user_version`). */
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 /**
  * Schema 2 → 3: client ownership, stored rejections, and row visibility history. Every filtered
  * view starts from an empty base after the migration, so a row can only be held by a replica that
  * received it at its current version or later.
  */
-export const MIGRATE_2_TO_3 = [
+const MIGRATE_2_TO_3 = [
   'ALTER TABLE client_watermarks ADD COLUMN subject TEXT',
   'ALTER TABLE client_watermarks ADD COLUMN rejections_json TEXT',
   'ALTER TABLE sync_rows ADD COLUMN first_version INTEGER NOT NULL DEFAULT 0',
   'UPDATE sync_rows SET first_version = server_version',
   'ALTER TABLE sync_rows ADD COLUMN left_json TEXT',
 ] as const;
+
+/**
+ * Schema 3 → 4: an index per table for shapes, and where exact creation versions start. Schema 3
+ * does not say whether it was itself migrated, so every row it holds counts as older.
+ */
+const MIGRATE_3_TO_4 = [
+  'ALTER TABLE sync_meta ADD COLUMN tracked_from INTEGER NOT NULL DEFAULT 0',
+  'UPDATE sync_meta SET tracked_from = server_version',
+  'CREATE INDEX IF NOT EXISTS idx_sync_rows_table ON sync_rows(table_name, server_version)',
+] as const;
+
+/** Statements that bring a database from schema `found` to the current one; `null` if none can. */
+export function migrationFrom(found: number): readonly string[] | null {
+  if (found === 2) return [...MIGRATE_2_TO_3, ...MIGRATE_3_TO_4];
+  return found === 3 ? MIGRATE_3_TO_4 : null;
+}
 
 /**
  * Per-WebSocket state persisted in Cloudflare's WebSocket attachment (`serializeAttachment`) so
@@ -184,7 +200,8 @@ const SCHEMA_STATEMENTS = [
     server_version INTEGER NOT NULL,
     authority_id TEXT NOT NULL,
     compacted_through INTEGER NOT NULL DEFAULT 0,
-    purge_floor_json TEXT
+    purge_floor_json TEXT,
+    tracked_from INTEGER NOT NULL DEFAULT 0
   )`,
   `CREATE TABLE client_watermarks (
     client_id TEXT PRIMARY KEY,
@@ -205,15 +222,81 @@ const SCHEMA_STATEMENTS = [
     PRIMARY KEY (table_name, row_id)
   )`,
   `CREATE INDEX idx_sync_rows_version ON sync_rows(server_version)`,
+  `CREATE INDEX idx_sync_rows_table ON sync_rows(table_name, server_version)`,
   `CREATE INDEX idx_sync_rows_tombstones ON sync_rows(committed_ms) WHERE deleted = 1`,
 ] as const;
 
-export const PULL_ROWS = `SELECT server_version, table_name, row_id, deleted, data_json, clocks_json,
+const PULL_COLUMNS = `SELECT server_version, table_name, row_id, deleted, data_json, clocks_json,
     first_version, left_json
-  FROM sync_rows
-  WHERE server_version > ?
-  ORDER BY server_version ASC
-  LIMIT ?`;
+  FROM sync_rows`;
+
+/** Workers refuse a compound SELECT with more terms. */
+const MAX_MERGED_TABLES = 5;
+/** Leaves room for the other parameters under the 100 that D1 and Durable Objects allow. */
+const MAX_FILTERED_TABLES = 90;
+
+export interface PullQuery {
+  readonly sql: string;
+  readonly params: readonly (string | number)[];
+}
+
+/**
+ * Selects up to `limit` rows changed after version `after`, in version order, for a replica that
+ * has everything up to `sinceVersion`. Tables outside `shape` are left out as far as SQL allows;
+ * `visibleRecords` decides in the end.
+ */
+export function pullQuery(
+  after: number,
+  sinceVersion: number,
+  shape: Shape | null,
+  limit: number,
+): PullQuery {
+  // Tombstones of rows created after `sinceVersion` are skipped: the replica cannot hold them.
+  // Rows from before `tracked_from` may be older than their `first_version` says. A replica that
+  // starts from nothing needs no tombstones at all.
+  const fresh = sinceVersion === 0;
+  const range = `server_version > ? AND ${
+    fresh
+      ? 'deleted = 0'
+      : `NOT (deleted = 1 AND first_version >
+           max(?, (SELECT tracked_from FROM sync_meta WHERE id = 1)))`
+  }`;
+  const bounds = fresh ? [after] : [after, sinceVersion];
+  const order = 'ORDER BY server_version LIMIT ?';
+  const tables = shape && [...new Set(shape.tables.map((t) => t.table))];
+  if (tables && tables.length > 0 && tables.length <= MAX_MERGED_TABLES) {
+    // One index range per table, merged by version: rows of other tables are never read.
+    const terms = tables.map(() => `${PULL_COLUMNS} WHERE table_name = ? AND ${range}`);
+    return {
+      sql: `${terms.join(' UNION ALL ')} ${order}`,
+      params: [...tables.flatMap((table) => [table, ...bounds]), limit],
+    };
+  }
+  if (tables && tables.length <= MAX_FILTERED_TABLES) {
+    // The `+` keeps SQLite on the version index. Collecting every row of the tables and sorting
+    // them would read a large table whole for each page.
+    const names = tables.map(() => '?').join(', ');
+    return {
+      sql: `${PULL_COLUMNS} WHERE ${range} AND +table_name IN (${names}) ${order}`,
+      params: [...bounds, ...tables, limit],
+    };
+  }
+  return { sql: `${PULL_COLUMNS} WHERE ${range} ${order}`, params: [...bounds, limit] };
+}
+
+/**
+ * Pages read during one broadcast, by what decides their rows. Only valid while nothing commits.
+ */
+export type SharedPages = Map<string, VisiblePage>;
+
+interface VisiblePage {
+  readonly serverVersion: number;
+  readonly hasMore: boolean;
+  readonly records: readonly AuthoritativeDelta[];
+}
+
+/** Bounds what a broadcast holds at once when every peer needs a page of its own. */
+const MAX_SHARED_PAGES = 16;
 
 export const SELECT_CLIENT =
   'SELECT last_mutation_id, subject, rejections_json FROM client_watermarks WHERE client_id = ?';
@@ -385,11 +468,13 @@ export class SqliteAuthority {
     return this.readClient(clientId).watermark;
   }
 
-  hasTombstones(): boolean {
-    const rows = this.storage.exec<SqlRow>(
-      'SELECT 1 AS present FROM sync_rows WHERE deleted = 1 LIMIT 1',
+  /** When the oldest tombstone was committed; `null` if there is none. */
+  oldestTombstoneMs(): number | null {
+    const rows = this.storage.exec<{ oldest: number | null }>(
+      'SELECT min(committed_ms) AS oldest FROM sync_rows WHERE deleted = 1',
     );
-    return rows.length > 0;
+    const oldest = rows[0]?.oldest ?? null;
+    return oldest === null ? null : Number(oldest);
   }
 
   rotateAuthorityId(): string {
@@ -521,7 +606,8 @@ export class SqliteAuthority {
    * Reads one consistent page of at most `limit` rows and about `maxPullBytes` changed after `sinceVersion`. Only rows
    * `principal` may read and `shape` selects are included; a row that stopped being one of them
    * is included as deleted, without data. A page can be partial and hold no records when
-   * everything it scanned was hidden.
+   * everything it scanned was hidden. Peers that need the same rows read them once when they are
+   * given the same `shared`.
    */
   pull(
     clientId: string,
@@ -530,6 +616,7 @@ export class SqliteAuthority {
     shape: Shape | null = null,
     principal: Principal = ANONYMOUS,
     physicalNowMs = Date.now(),
+    shared: SharedPages | null = null,
   ): PullBundle & { readonly clock: AuthorityClock } {
     validateShape(shape, this.limits);
     const view = new View(this.policy, principal, shape);
@@ -545,32 +632,43 @@ export class SqliteAuthority {
       }
       const client = this.readClient(clientId);
       checkOwner(client, principal, clientId);
-      const compactedThrough = Number(meta.compacted_through);
-      const pageLimit = Math.max(1, limit);
-
-      let serverVersion = sinceVersion;
-      let hasMore = true;
-      const records: AuthoritativeDelta[] = [];
-      for (let scan = 0; scan < MAX_HIDDEN_SCANS && hasMore && records.length === 0; scan += 1) {
-        const stored = this.storage.iterate<PullQueryRow>(PULL_ROWS, serverVersion, pageLimit + 1);
-        const page = cutPage(stored, pageLimit, this.maxPullBytes);
-        ({ hasMore } = page);
-        const last = page.rows.at(-1);
-        serverVersion = hasMore && last ? Number(last.server_version) : current;
-        records.push(...visibleRecords(view, page.rows, sinceVersion));
+      const key = shared && JSON.stringify([sinceVersion, limit, shape, principal]);
+      let page = key === null ? undefined : shared?.get(key);
+      if (!page) {
+        page = this.readPage(view, sinceVersion, current, Math.max(1, limit), shape);
+        if (shared && key !== null && shared.size < MAX_SHARED_PAGES) shared.set(key, page);
       }
-
       return {
-        serverVersion,
+        ...page,
         lastMutationId: client.watermark,
-        records,
-        hasMore,
         authorityId: String(meta.authority_id),
-        compactedThrough,
+        compactedThrough: Number(meta.compacted_through),
         viewId: view.id,
         clock: { nowMs: physicalNowMs, maxDriftMs: this.maxDriftMs },
       };
     });
+  }
+
+  private readPage(
+    view: View,
+    sinceVersion: number,
+    current: number,
+    limit: number,
+    shape: Shape | null,
+  ): VisiblePage {
+    let serverVersion = sinceVersion;
+    let hasMore = true;
+    const records: AuthoritativeDelta[] = [];
+    for (let scan = 0; scan < MAX_HIDDEN_SCANS && hasMore && records.length === 0; scan += 1) {
+      const { sql, params } = pullQuery(serverVersion, sinceVersion, shape, limit + 1);
+      const stored = this.storage.iterate<PullQueryRow>(sql, ...params);
+      const page = cutPage(stored, limit, this.maxPullBytes);
+      ({ hasMore } = page);
+      const last = page.rows.at(-1);
+      serverVersion = hasMore && last ? Number(last.server_version) : current;
+      records.push(...visibleRecords(view, page.rows, sinceVersion));
+    }
+    return { serverVersion, hasMore, records };
   }
 
   /**
@@ -652,8 +750,9 @@ export class SqliteAuthority {
       }
       const meta = this.readMeta();
       const found = Number(meta.schema_version);
-      if (found === 2) {
-        for (const stmt of MIGRATE_2_TO_3) this.storage.exec(stmt);
+      const migration = migrationFrom(found);
+      if (migration) {
+        for (const stmt of migration) this.storage.exec(stmt);
         this.storage.exec('UPDATE sync_meta SET schema_version = ? WHERE id = 1', SCHEMA_VERSION);
       } else if (found !== SCHEMA_VERSION) {
         throw new EdgeAuthorityError(

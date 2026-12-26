@@ -138,7 +138,7 @@ async function routeD1(
     const bytes = await readBinaryRequestBody(request, config.maxBodyBytes);
     const frame = decodeFrame(bytes);
     const reply = await exchangeD1Frame(frame, authority, config, principal);
-    return binaryResponse(encodeFrame(reply));
+    return binaryResponse(encodeFrame(reply), request.headers);
   }
 
   if (pathname === '/v1/ws') {
