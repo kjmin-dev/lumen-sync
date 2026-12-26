@@ -1,13 +1,15 @@
 import { decodeFrame, encodeFrame, type SyncFrame } from '@lumen-sync/core';
 import {
   applyCorsHeaders,
+  authorized,
   corsAllowOrigin,
   type EdgeConfig,
   type EdgeEnv,
-  guardRequest,
+  guardOrigin,
   handlePreflight,
   readBinaryRequestBody,
   resolveConfig,
+  unauthorizedError,
 } from './config.js';
 import { D1Authority } from './d1.js';
 import {
@@ -19,6 +21,7 @@ import {
   unexpectedFrameError,
 } from './errors.js';
 import { validatePresence } from './lww.js';
+import { ANONYMOUS, type Principal, type SyncPolicy } from './policy.js';
 
 export interface EdgeHandlerOptions {
   /**
@@ -31,6 +34,16 @@ export interface EdgeHandlerOptions {
 
 export interface D1HandlerOptions {
   readonly config?: Partial<EdgeConfig>;
+  /** Mutator hooks and row-level authorization (`docs/design.md` §8). */
+  readonly policy?: SyncPolicy;
+  /**
+   * Establishes who a request speaks for; `null` answers 401. Replaces the shared
+   * `LUMEN_SYNC_AUTH_TOKEN` check. Verify a signed token: see `bearerToken`.
+   */
+  readonly authenticate?: (
+    request: Request,
+    env: EdgeEnv,
+  ) => Principal | null | Promise<Principal | null>;
 }
 
 /**
@@ -68,7 +81,7 @@ export function createD1Handler(options: D1HandlerOptions = {}): ExportedHandler
       const corsOrigin = corsAllowOrigin(request.headers, config);
       let response: Response;
       try {
-        response = await routeD1(request, env, config);
+        response = await routeD1(request, env, config, options);
       } catch (error: unknown) {
         response = toErrorResponse(toEdgeError(error));
       }
@@ -77,7 +90,12 @@ export function createD1Handler(options: D1HandlerOptions = {}): ExportedHandler
   };
 }
 
-async function routeD1(request: Request, env: EdgeEnv, config: EdgeConfig): Promise<Response> {
+async function routeD1(
+  request: Request,
+  env: EdgeEnv,
+  config: EdgeConfig,
+  options: D1HandlerOptions,
+): Promise<Response> {
   const db = env.DB;
   if (!db) {
     throw new EdgeAuthorityError(500, 'internal', 'missing DB D1 binding');
@@ -87,6 +105,7 @@ async function routeD1(request: Request, env: EdgeEnv, config: EdgeConfig): Prom
     maxDriftMs: config.maxDriftMs,
     maxPullRecords: config.maxPullRecords,
     limits: config.limits,
+    policy: options.policy ?? null,
   });
 
   const { pathname } = new URL(request.url);
@@ -105,13 +124,19 @@ async function routeD1(request: Request, env: EdgeEnv, config: EdgeConfig): Prom
   }
 
   if (pathname === '/v1/sync') {
-    guardRequest(request, config);
+    guardOrigin(request, config);
+    const principal = options.authenticate
+      ? await options.authenticate(request, env)
+      : authorized(request.headers, config)
+        ? ANONYMOUS
+        : null;
+    if (principal === null) throw unauthorizedError();
     if (method !== 'POST') {
       throw new EdgeAuthorityError(405, 'method_not_allowed', 'use POST /v1/sync');
     }
     const bytes = await readBinaryRequestBody(request, config.maxBodyBytes);
     const frame = decodeFrame(bytes);
-    const reply = await exchangeD1Frame(frame, authority, config);
+    const reply = await exchangeD1Frame(frame, authority, config, principal);
     return binaryResponse(encodeFrame(reply));
   }
 
@@ -130,14 +155,21 @@ async function exchangeD1Frame(
   frame: SyncFrame,
   authority: D1Authority,
   config: EdgeConfig,
+  principal: Principal,
 ): Promise<SyncFrame> {
   switch (frame.kind) {
     case 'push': {
-      const receipt = await authority.push(frame.clientId, frame.mutations, frame.authorityId);
+      const receipt = await authority.push(
+        frame.clientId,
+        frame.mutations,
+        frame.authorityId,
+        Date.now(),
+        principal,
+      );
       return { kind: 'pushAck', receipt };
     }
     case 'pullRequest': {
-      const page = await authority.pull(frame.clientId, frame.sinceVersion, config.maxPullRecords);
+      const page = await authority.pull(frame.clientId, frame.sinceVersion, frame.shape, principal);
       return {
         kind: 'pullDelta',
         serverVersion: page.serverVersion,
@@ -146,6 +178,7 @@ async function exchangeD1Frame(
         hasMore: page.hasMore ?? false,
         authorityId: page.authorityId ?? (await authority.authorityId()),
         compactedThrough: page.compactedThrough ?? 0,
+        viewId: page.viewId ?? '',
       };
     }
     case 'ping':

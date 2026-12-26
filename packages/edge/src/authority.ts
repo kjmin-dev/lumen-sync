@@ -3,9 +3,11 @@ import {
   type AuthoritativeDelta,
   compareHlc,
   type HlcTimestamp,
+  type MutationRejection,
   type PendingMutation,
   type PullBundle,
   type PushReceipt,
+  type Shape,
 } from '@lumen-sync/core';
 import { DEFAULT_PUSH_LIMITS, type PushLimits } from './config.js';
 import { EdgeAuthorityError } from './errors.js';
@@ -23,10 +25,43 @@ import {
   type RowState,
   serializeRowClocks,
   validatePush,
+  visibleFields,
 } from './lww.js';
+import {
+  ANONYMOUS,
+  audienceOf,
+  checkOwner,
+  type ClientState,
+  decide,
+  type Departures,
+  MAX_HIDDEN_SCANS,
+  parseClient,
+  parseDepartures,
+  type Principal,
+  recordDeparture,
+  rejectionOf,
+  serializeDepartures,
+  serializeRejections,
+  type SyncPolicy,
+  validateShape,
+  View,
+} from './policy.js';
 
 /** Schema version stored in `sync_meta.schema_version` (DO SQLite forbids `PRAGMA user_version`). */
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
+
+/**
+ * Schema 2 → 3: client ownership, stored rejections, and row visibility history. Every filtered
+ * view starts from an empty base after the migration, so a row can only be held by a replica that
+ * received it at its current version or later.
+ */
+export const MIGRATE_2_TO_3 = [
+  'ALTER TABLE client_watermarks ADD COLUMN subject TEXT',
+  'ALTER TABLE client_watermarks ADD COLUMN rejections_json TEXT',
+  'ALTER TABLE sync_rows ADD COLUMN first_version INTEGER NOT NULL DEFAULT 0',
+  'UPDATE sync_rows SET first_version = server_version',
+  'ALTER TABLE sync_rows ADD COLUMN left_json TEXT',
+] as const;
 
 /**
  * Per-WebSocket state persisted in Cloudflare's WebSocket attachment (`serializeAttachment`) so
@@ -38,6 +73,10 @@ export interface WsSessionAttachment {
   cursor: number | null;
   deliveredMark: number | null;
   rooms: string[];
+  /** Established at the upgrade, for the whole session. */
+  principal: Principal;
+  /** The rows the replica subscribed to. */
+  shape: Shape | null;
 }
 
 export interface CompactionResult {
@@ -74,6 +113,8 @@ export interface SqliteAuthorityOptions {
   readonly nodeId?: number;
   readonly maxDriftMs?: number;
   readonly limits?: PushLimits;
+  /** Mutator hooks and read authorization; without one every caller may write and read all. */
+  readonly policy?: SyncPolicy | null;
 }
 
 interface MetaRow extends SqlRow {
@@ -90,20 +131,34 @@ interface TableNameRow extends SqlRow {
 
 interface WatermarkRow extends SqlRow {
   last_mutation_id: number;
+  subject: string | null;
+  rejections_json: string | null;
+}
+
+/** A row as the authority stores it. */
+export interface StoredRowState {
+  readonly state: RowState;
+  /** Version that created the row; `null` before its first write. */
+  readonly firstVersion: number | null;
+  left: Departures;
 }
 
 interface StoredSyncRow extends SqlRow {
   data_json: string;
   clocks_json: string;
+  first_version: number;
+  left_json: string | null;
 }
 
-interface PullQueryRow extends SqlRow {
+export interface PullQueryRow extends SqlRow {
   server_version: number;
   table_name: string;
   row_id: string;
   deleted: number;
   data_json: string;
   clocks_json: string;
+  first_version: number;
+  left_json: string | null;
 }
 
 interface TombstoneRow extends SqlRow {
@@ -124,7 +179,9 @@ const SCHEMA_STATEMENTS = [
   )`,
   `CREATE TABLE client_watermarks (
     client_id TEXT PRIMARY KEY,
-    last_mutation_id INTEGER NOT NULL
+    last_mutation_id INTEGER NOT NULL,
+    subject TEXT,
+    rejections_json TEXT
   )`,
   `CREATE TABLE sync_rows (
     table_name TEXT NOT NULL,
@@ -134,11 +191,109 @@ const SCHEMA_STATEMENTS = [
     data_json TEXT NOT NULL,
     clocks_json TEXT NOT NULL,
     committed_ms INTEGER NOT NULL,
+    first_version INTEGER NOT NULL,
+    left_json TEXT,
     PRIMARY KEY (table_name, row_id)
   )`,
   `CREATE INDEX idx_sync_rows_version ON sync_rows(server_version)`,
   `CREATE INDEX idx_sync_rows_tombstones ON sync_rows(committed_ms) WHERE deleted = 1`,
 ] as const;
+
+export const PULL_ROWS = `SELECT server_version, table_name, row_id, deleted, data_json, clocks_json,
+    first_version, left_json
+  FROM sync_rows
+  WHERE server_version > ?
+  ORDER BY server_version ASC
+  LIMIT ?`;
+
+export const SELECT_CLIENT =
+  'SELECT last_mutation_id, subject, rejections_json FROM client_watermarks WHERE client_id = ?';
+
+export const UPSERT_CLIENT = `INSERT INTO client_watermarks
+    (client_id, last_mutation_id, subject, rejections_json) VALUES (?, ?, ?, ?)
+  ON CONFLICT(client_id) DO UPDATE SET
+    last_mutation_id = excluded.last_mutation_id,
+    subject = excluded.subject,
+    rejections_json = excluded.rejections_json`;
+
+export function clientBindings(
+  clientId: string,
+  client: ClientState,
+): [string, number, string | null, string | null] {
+  return [clientId, client.watermark, client.subject, serializeRejections(client.rejections)];
+}
+
+/** Stored rows as `view` presents them to a replica that has everything up to `sinceVersion`. */
+export function visibleRecords(
+  view: View,
+  rows: readonly PullQueryRow[],
+  sinceVersion: number,
+): AuthoritativeDelta[] {
+  const records: AuthoritativeDelta[] = [];
+  for (const row of rows) {
+    const table = String(row.table_name);
+    const rowId = String(row.row_id);
+    const hlc = rowHlc({ data: {}, clocks: parseRowClocks(table, rowId, String(row.clocks_json)) });
+    if (!hlc) {
+      throw new EdgeAuthorityError(500, 'corrupt_row', `${table}/${rowId} has no clock`);
+    }
+    const deleted = Number(row.deleted) !== 0;
+    const fields = parseRowData(table, rowId, String(row.data_json));
+    const visibility = view.judge(
+      {
+        table,
+        rowId,
+        deleted,
+        fields,
+        firstVersion: Number(row.first_version),
+        left: parseDepartures(row.left_json),
+      },
+      sinceVersion,
+    );
+    if (visibility === 'hidden') continue;
+    records.push({
+      serverVersion: Number(row.server_version),
+      table,
+      rowId,
+      hlc,
+      deleted: visibility === 'removed',
+      data: visibility === 'removed' ? {} : fields,
+    });
+  }
+  return records;
+}
+
+/**
+ * Runs the policy and, unless it rejects, merges the mutation into `row`. `version` is the one the
+ * row takes if it changes.
+ */
+export function applyMutation(
+  policy: SyncPolicy | null,
+  principal: Principal,
+  m: PendingMutation,
+  row: StoredRowState,
+  version: number,
+): { readonly changed: boolean; readonly rejection: MutationRejection | null } {
+  const { table, rowId } = m;
+  const { state } = row;
+  const decision = decide(policy, principal, {
+    table,
+    rowId,
+    patch: m.patch,
+    current: visibleFields(state),
+  });
+  if (decision.action === 'reject') {
+    return { changed: false, rejection: rejectionOf(m, decision.reason) };
+  }
+  const patch = decision.action === 'rewrite' ? decision.patch : m.patch;
+  const before = audienceOf(policy, table, rowId, visibleFields(state));
+  const changed = patch === null ? applyDelete(state, m.hlc) : applyUpsert(state, patch, m.hlc);
+  if (changed) {
+    const after = audienceOf(policy, table, rowId, visibleFields(state));
+    row.left = recordDeparture(row.left, before, after, version);
+  }
+  return { changed, rejection: null };
+}
 
 /**
  * Synchronous SQLite authority engine matching `lumen_sync_core::SqliteAuthorityEngine`. Runs
@@ -148,6 +303,7 @@ export class SqliteAuthority {
   private readonly storage: SyncSqlStorage;
   private readonly maxDriftMs: number;
   private readonly limits: PushLimits;
+  private readonly policy: SyncPolicy | null;
   private clock: HlcTimestamp;
   private cachedAuthorityId: string;
 
@@ -156,6 +312,7 @@ export class SqliteAuthority {
     const nodeId = options.nodeId ?? 1;
     this.maxDriftMs = options.maxDriftMs ?? 60_000;
     this.limits = options.limits ?? DEFAULT_PUSH_LIMITS;
+    this.policy = options.policy ?? null;
     this.clock = { wallMs: 0, logical: 0, nodeId };
     this.cachedAuthorityId = this.initSchema();
   }
@@ -175,7 +332,7 @@ export class SqliteAuthority {
   }
 
   clientWatermark(clientId: string): number {
-    return this.readWatermark(clientId);
+    return this.readClient(clientId).watermark;
   }
 
   hasTombstones(): boolean {
@@ -208,12 +365,17 @@ export class SqliteAuthority {
    * Applies a batch of client mutations atomically inside `transactionSync`, enforcing contiguous
    * per-client watermarks, bounded HLC drift, and field-level LWW with delete tombstones.
    * Any error rolls back all row, watermark, version, and authority clock changes.
+   *
+   * A mutation the policy rejects is consumed: it changes no row but advances the watermark, so
+   * the replica retires it and the mutations queued behind it go through. The first identified
+   * principal to push for a client id owns it from then on.
    */
   applyPush(
     clientId: string,
     mutations: readonly PendingMutation[],
     authorityId: string | null,
     physicalNowMs = Date.now(),
+    principal: Principal = ANONYMOUS,
   ): PushReceipt {
     this.verifyAuthority(authorityId);
     validatePush(clientId, mutations, this.limits);
@@ -221,51 +383,62 @@ export class SqliteAuthority {
     const outcome = this.storage.transactionSync(() => {
       const meta = this.readMeta();
       const initialVersion = Number(meta.server_version);
-      const initialWatermark = this.readWatermark(clientId);
+      const client = this.readClient(clientId);
+      checkOwner(client, principal, clientId);
+      const claimed = client.subject === null && principal.subject !== null;
+      client.subject = principal.subject;
+      const initialWatermark = client.watermark;
       const purgeFloor =
         meta.purge_floor_json !== null
           ? parseStoredHlc('sync_meta', 'purge_floor', meta.purge_floor_json)
           : null;
 
-      let lastSeen = initialWatermark;
+      const rejections: MutationRejection[] = [];
       let serverVersion = initialVersion;
       let nextClock = this.clock;
       let appliedCount = 0;
       let deduplicatedCount = 0;
 
       for (const m of mutations) {
-        if (m.mutationId <= lastSeen) {
+        if (m.mutationId <= client.watermark) {
           deduplicatedCount += 1;
+          if (m.mutationId <= initialWatermark) {
+            const earlier = client.rejections.find((r) => r.mutationId === m.mutationId);
+            if (earlier) rejections.push(earlier);
+          }
           continue;
         }
-        if (m.mutationId !== lastSeen + 1) {
+        if (m.mutationId !== client.watermark + 1) {
           throw new EdgeAuthorityError(
             422,
             'mutation_gap',
-            `mutation gap for client \`${clientId}\`: expected mutation_id ${lastSeen + 1}, received ${m.mutationId}`,
+            `mutation gap for client \`${clientId}\`: expected mutation_id ${client.watermark + 1}, received ${m.mutationId}`,
           );
         }
         nextClock = observeRemoteHlc(nextClock, m.hlc, physicalNowMs, this.maxDriftMs);
 
-        const row = this.readRow(m.table, m.rowId) ?? absentRowState(purgeFloor);
-        const changed =
-          m.patch === null ? applyDelete(row, m.hlc) : applyUpsert(row, m.patch, m.hlc);
-        if (changed) {
+        client.watermark = m.mutationId;
+
+        const row = this.readRow(m.table, m.rowId) ?? {
+          state: absentRowState(purgeFloor),
+          firstVersion: null,
+          left: {},
+        };
+        const merged = applyMutation(this.policy, principal, m, row, serverVersion + 1);
+        if (merged.rejection) {
+          client.rejections.push(merged.rejection);
+          rejections.push(merged.rejection);
+          continue;
+        }
+        if (merged.changed) {
           serverVersion += 1;
           this.writeRow(m.table, m.rowId, serverVersion, physicalNowMs, row);
         }
-
-        lastSeen = m.mutationId;
         appliedCount += 1;
       }
 
-      if (lastSeen !== initialWatermark) {
-        this.storage.exec(
-          `INSERT INTO client_watermarks (client_id, last_mutation_id) VALUES (?, ?)
-           ON CONFLICT(client_id) DO UPDATE SET last_mutation_id = excluded.last_mutation_id`,
-          clientId,
-          lastSeen,
-        );
+      if (client.watermark !== initialWatermark || claimed) {
+        this.storage.exec(UPSERT_CLIENT, ...clientBindings(clientId, client));
       }
       if (serverVersion !== initialVersion) {
         this.storage.exec('UPDATE sync_meta SET server_version = ? WHERE id = 1', serverVersion);
@@ -274,9 +447,10 @@ export class SqliteAuthority {
       return {
         receipt: {
           serverVersion,
-          lastMutationId: lastSeen,
+          lastMutationId: client.watermark,
           appliedCount,
           deduplicatedCount,
+          rejections,
         },
         nextClock,
       };
@@ -286,8 +460,21 @@ export class SqliteAuthority {
     return outcome.receipt;
   }
 
-  /** Reads one consistent page of at most `limit` rows changed after `sinceVersion`. */
-  pull(clientId: string, sinceVersion: number, limit: number): PullBundle {
+  /**
+   * Reads one consistent page of at most `limit` rows changed after `sinceVersion`. Only rows
+   * `principal` may read and `shape` selects are included; a row that stopped being one of them
+   * is included as deleted, without data. A page can be partial and hold no records when
+   * everything it scanned was hidden.
+   */
+  pull(
+    clientId: string,
+    sinceVersion: number,
+    limit: number,
+    shape: Shape | null = null,
+    principal: Principal = ANONYMOUS,
+  ): PullBundle {
+    validateShape(shape, this.limits);
+    const view = new View(this.policy, principal, shape);
     return this.storage.transactionSync(() => {
       const meta = this.readMeta();
       const current = Number(meta.server_version);
@@ -298,50 +485,31 @@ export class SqliteAuthority {
           `pull since version ${sinceVersion} is ahead of the authority (server_version ${current}); the replica belongs to a different or reset authority`,
         );
       }
-      const lastMutationId = this.readWatermark(clientId);
+      const client = this.readClient(clientId);
+      checkOwner(client, principal, clientId);
       const compactedThrough = Number(meta.compacted_through);
       const pageLimit = Math.max(1, limit);
 
-      const rows = this.storage.exec<PullQueryRow>(
-        `SELECT server_version, table_name, row_id, deleted, data_json, clocks_json
-         FROM sync_rows
-         WHERE server_version > ?
-         ORDER BY server_version ASC
-         LIMIT ?`,
-        sinceVersion,
-        pageLimit + 1,
-      );
+      let serverVersion = sinceVersion;
+      let hasMore = true;
+      const records: AuthoritativeDelta[] = [];
+      for (let scan = 0; scan < MAX_HIDDEN_SCANS && hasMore && records.length === 0; scan += 1) {
+        const rows = this.storage.exec<PullQueryRow>(PULL_ROWS, serverVersion, pageLimit + 1);
+        hasMore = rows.length > pageLimit;
+        const page = hasMore ? rows.slice(0, pageLimit) : rows;
+        const last = page.at(-1);
+        serverVersion = hasMore && last ? Number(last.server_version) : current;
+        records.push(...visibleRecords(view, page, sinceVersion));
+      }
 
-      const hasMore = rows.length > pageLimit;
-      const sliced = hasMore ? rows.slice(0, pageLimit) : rows;
-      const records: AuthoritativeDelta[] = sliced.map((row) => {
-        const table = String(row.table_name);
-        const rowId = String(row.row_id);
-        const clocks = parseRowClocks(table, rowId, String(row.clocks_json));
-        const hlc = rowHlc({ data: {}, clocks });
-        if (!hlc) {
-          throw new EdgeAuthorityError(500, 'corrupt_row', `${table}/${rowId} has no clock`);
-        }
-        const data = parseRowData(table, rowId, String(row.data_json));
-        return {
-          serverVersion: Number(row.server_version),
-          table,
-          rowId,
-          hlc,
-          deleted: Number(row.deleted) !== 0,
-          data,
-        };
-      });
-
-      const lastRecord = records.at(-1);
-      const serverVersion = hasMore && lastRecord ? lastRecord.serverVersion : current;
       return {
         serverVersion,
-        lastMutationId,
+        lastMutationId: client.watermark,
         records,
         hasMore,
         authorityId: String(meta.authority_id),
         compactedThrough,
+        viewId: view.id,
       };
     });
   }
@@ -425,7 +593,10 @@ export class SqliteAuthority {
       }
       const meta = this.readMeta();
       const found = Number(meta.schema_version);
-      if (found !== SCHEMA_VERSION) {
+      if (found === 2) {
+        for (const stmt of MIGRATE_2_TO_3) this.storage.exec(stmt);
+        this.storage.exec('UPDATE sync_meta SET schema_version = ? WHERE id = 1', SCHEMA_VERSION);
+      } else if (found !== SCHEMA_VERSION) {
         throw new EdgeAuthorityError(
           500,
           'unsupported_schema',
@@ -448,26 +619,26 @@ export class SqliteAuthority {
     return meta;
   }
 
-  private readWatermark(clientId: string): number {
-    const rows = this.storage.exec<WatermarkRow>(
-      'SELECT last_mutation_id FROM client_watermarks WHERE client_id = ?',
-      clientId,
-    );
-    const row = rows[0];
-    return row ? Number(row.last_mutation_id) : 0;
+  private readClient(clientId: string): ClientState {
+    return parseClient(this.storage.exec<WatermarkRow>(SELECT_CLIENT, clientId)[0]);
   }
 
-  private readRow(table: string, rowId: string): RowState | null {
+  private readRow(table: string, rowId: string): StoredRowState | null {
     const rows = this.storage.exec<StoredSyncRow>(
-      'SELECT data_json, clocks_json FROM sync_rows WHERE table_name = ? AND row_id = ?',
+      `SELECT data_json, clocks_json, first_version, left_json
+       FROM sync_rows WHERE table_name = ? AND row_id = ?`,
       table,
       rowId,
     );
     const row = rows[0];
     if (!row) return null;
     return {
-      data: parseRowData(table, rowId, String(row.data_json)),
-      clocks: parseRowClocks(table, rowId, String(row.clocks_json)),
+      state: {
+        data: parseRowData(table, rowId, String(row.data_json)),
+        clocks: parseRowClocks(table, rowId, String(row.clocks_json)),
+      },
+      firstVersion: Number(row.first_version),
+      left: parseDepartures(row.left_json),
     };
   }
 
@@ -476,25 +647,29 @@ export class SqliteAuthority {
     rowId: string,
     serverVersion: number,
     committedMs: number,
-    row: RowState,
+    row: StoredRowState,
   ): void {
     this.storage.exec(
       `INSERT INTO sync_rows
-         (table_name, row_id, server_version, deleted, data_json, clocks_json, committed_ms)
-       VALUES (?, ?, ?, ?, ?, ?, ?)
+         (table_name, row_id, server_version, deleted, data_json, clocks_json, committed_ms,
+          first_version, left_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(table_name, row_id) DO UPDATE SET
          server_version = excluded.server_version,
          deleted = excluded.deleted,
          data_json = excluded.data_json,
          clocks_json = excluded.clocks_json,
-         committed_ms = excluded.committed_ms`,
+         committed_ms = excluded.committed_ms,
+         left_json = excluded.left_json`,
       table,
       rowId,
       serverVersion,
-      isRowDeleted(row) ? 1 : 0,
-      JSON.stringify(row.data),
-      serializeRowClocks(row.clocks),
+      isRowDeleted(row.state) ? 1 : 0,
+      JSON.stringify(row.state.data),
+      serializeRowClocks(row.state.clocks),
       committedMs,
+      row.firstVersion ?? serverVersion,
+      serializeDepartures(row.left),
     );
   }
 }

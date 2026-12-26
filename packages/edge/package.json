@@ -21,7 +21,7 @@
   },
   "scripts": {
     "build": "tsrs -p tsconfig.build.json",
-    "typecheck": "tsrs -p tsconfig.build.json --noEmit && tsrs -p tsconfig.test.json --noEmit"
+    "typecheck": "tsrs -p tsconfig.json --noEmit && tsrs -p tsconfig.test.json --noEmit"
   },
   "dependencies": {
     "@lumen-sync/core": "workspace:*"

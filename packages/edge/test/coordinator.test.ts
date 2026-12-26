@@ -221,8 +221,8 @@ describe('EdgeSyncCoordinator on Miniflare (workerd)', () => {
     const wsB = await openWs(wsUrlOf(open.url));
 
     // Subscribe both.
-    wsA.send(encodeFrame({ kind: 'pullRequest', clientId: 'ws-a', sinceVersion: 0 }));
-    wsB.send(encodeFrame({ kind: 'pullRequest', clientId: 'ws-b', sinceVersion: 0 }));
+    wsA.send(encodeFrame({ kind: 'pullRequest', clientId: 'ws-a', sinceVersion: 0, shape: null }));
+    wsB.send(encodeFrame({ kind: 'pullRequest', clientId: 'ws-b', sinceVersion: 0, shape: null }));
     expect((await nextFrame(wsA)).kind).toBe('pullDelta');
     expect((await nextFrame(wsB)).kind).toBe('pullDelta');
 
@@ -315,7 +315,9 @@ describe('EdgeSyncCoordinator on Miniflare (workerd)', () => {
 
     // Session bound violation -> error `session_bound` + close 1008.
     const closePromise = waitClose(wsA);
-    wsA.send(encodeFrame({ kind: 'pullRequest', clientId: 'impostor', sinceVersion: 0 }));
+    wsA.send(
+      encodeFrame({ kind: 'pullRequest', clientId: 'impostor', sinceVersion: 0, shape: null }),
+    );
     expect(await nextFrame(wsA)).toMatchObject({ kind: 'error', code: 'session_bound' });
     expect((await closePromise).code).toBe(1008);
 
@@ -448,6 +450,8 @@ describe('Hibernation-safe attachment recovery', () => {
       cursor: 1,
       deliveredMark: 1,
       rooms: ['room-alpha'],
+      principal: { subject: 'alice', claims: { team: 'blue' } },
+      shape: { tables: [{ table: 'docs', where: [] }] },
     };
     const roundTripped = structuredClone(attachment);
 
