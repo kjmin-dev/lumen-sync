@@ -480,6 +480,25 @@ describe('WebSocketSyncClient', () => {
     client.stop();
   });
 
+  it('pulls a malformed page again instead of skipping its rows', () => {
+    const engine = new SyncEngine('c1', 7);
+    const client = harness(engine);
+    client.start();
+    last().open();
+    last().deliver(page(2, 0, true, ['a', 'b']));
+    const good = page(4, 0, true, ['c', 'd']);
+    if (good.kind !== 'pullDelta') throw new Error('not a page');
+    last().deliver({ ...good, serverVersion: 3 });
+    expect(client.getSnapshot()).toMatchObject({ connection: 'backoff' });
+    expect(client.getSnapshot().lastError?.code).toBe('invalid_frame');
+    expect(engine.queryTable('t').map((r) => r.id)).toEqual(['a', 'b']);
+
+    vi.advanceTimersByTime(100);
+    last().open();
+    expect(last().take()[0]).toMatchObject({ kind: 'pullRequest', sinceVersion: 2 });
+    client.stop();
+  });
+
   it('treats undecodable or server-only frames as a broken session', () => {
     const engine = new SyncEngine('c1', 7);
     const client = harness(engine);

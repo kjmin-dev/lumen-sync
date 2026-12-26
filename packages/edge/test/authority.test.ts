@@ -119,7 +119,7 @@ describe('SqliteAuthority (DO SQLite semantics)', () => {
     }
   });
 
-  it('rejects drift, logical overflow, and mutation gaps with full transaction and clock rollback', () => {
+  it('rejects drift and mutation gaps with full transaction and clock rollback', () => {
     const { storage } = createNodeSqlStorage();
     const auth = new SqliteAuthority(storage, { maxDriftMs: 5_000 });
 
@@ -144,17 +144,6 @@ describe('SqliteAuthority (DO SQLite semantics)', () => {
     ).toThrowError(expect.objectContaining({ status: 422, code: 'clock_drift_exceeded' }));
     expect(auth.currentVersion()).toBe(0);
 
-    // Logical overflow rejects without advancing state or authority clock.
-    expect(() =>
-      auth.applyPush(
-        'c1',
-        [mutation('c1', 1, 'r1', hlc(NOW, MAX_HLC_LOGICAL, 2), { a: 1 })],
-        null,
-        NOW,
-      ),
-    ).toThrowError(expect.objectContaining({ status: 422, code: 'logical_overflow' }));
-    expect(auth.currentVersion()).toBe(0);
-
     // Subsequent valid push still succeeds (clock was not poisoned).
     const ok = auth.applyPush('c1', [mutation('c1', 1, 'r1', hlc(NOW), { a: 1 })], null, NOW);
     expect(ok).toEqual({
@@ -164,6 +153,17 @@ describe('SqliteAuthority (DO SQLite semantics)', () => {
       deduplicatedCount: 0,
       rejections: [],
     });
+  });
+
+  it('is not blocked by a client whose clock has a full counter at the drift bound', () => {
+    const { storage } = createNodeSqlStorage();
+    const auth = new SqliteAuthority(storage, { maxDriftMs: 5_000 });
+    const full = hlc(NOW + 5_000, MAX_HLC_LOGICAL, 9);
+    auth.applyPush('c1', [mutation('c1', 1, 'r1', full, { a: 1 })], null, NOW);
+    for (const id of [1, 2, 3]) {
+      auth.applyPush('c2', [mutation('c2', id, 'r2', hlc(NOW), { a: id })], null, NOW);
+    }
+    expect(auth.clientWatermark('c2')).toBe(3);
   });
 
   it('enforces UTF-8 byte push limits and authority identity checks', () => {

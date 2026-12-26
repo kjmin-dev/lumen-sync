@@ -263,7 +263,7 @@ impl SyncEngine {
                 "patch values must be string, number, boolean, or null".to_owned(),
             ));
         }
-        self.clock = self.clock.tick_local(now_ms)?;
+        self.clock = self.clock.tick_local(now_ms);
         let mutation = MutationEnvelope {
             client_id: self.client_id.to_string(),
             mutation_id: self.next_mutation_id,

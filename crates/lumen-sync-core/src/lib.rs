@@ -33,8 +33,6 @@ const MAX_HIDDEN_SCANS: usize = 16;
 pub enum SyncError {
     #[error("clock drift exceeded maximum ({drift_ms} ms > {max_drift_ms} ms)")]
     ClockDriftExceeded { drift_ms: u64, max_drift_ms: u64 },
-    #[error("logical counter overflow on HLC tick")]
-    LogicalOverflow,
     #[error("invalid binary frame: {0}")]
     InvalidFrame(&'static str),
     #[error("invalid push: {0}")]
@@ -81,7 +79,6 @@ impl SyncError {
     pub const fn code(&self) -> &'static str {
         match self {
             Self::ClockDriftExceeded { .. } => "clock_drift_exceeded",
-            Self::LogicalOverflow => "logical_overflow",
             Self::InvalidFrame(_) => "invalid_frame",
             Self::InvalidPush(_) => "invalid_push",
             Self::MutationGap { .. } => "mutation_gap",
@@ -141,26 +138,13 @@ impl Hlc {
         (self.wall_ms << 16) | (self.logical as u64)
     }
 
-    pub fn tick_local(&self, physical_now_ms: u64) -> Result<Self, SyncError> {
-        if physical_now_ms > self.wall_ms {
-            Ok(Self {
-                wall_ms: physical_now_ms,
-                logical: 0,
-                node_id: self.node_id,
-            })
-        } else {
-            let next_logical = self
-                .logical
-                .checked_add(1)
-                .ok_or(SyncError::LogicalOverflow)?;
-            Ok(Self {
-                wall_ms: self.wall_ms,
-                logical: next_logical,
-                node_id: self.node_id,
-            })
-        }
+    /// The next clock this node issues: `physical_now_ms` if it is ahead of the last one,
+    /// otherwise the successor of the last one.
+    pub fn tick_local(&self, physical_now_ms: u64) -> Self {
+        self.after((self.wall_ms, self.logical), physical_now_ms)
     }
 
+    /// Advances past `remote`, unless it runs ahead of `physical_now_ms + max_drift_ms`.
     pub fn observe_remote(
         &self,
         remote: &Self,
@@ -173,29 +157,24 @@ impl Hlc {
                 max_drift_ms,
             });
         }
-        let next_wall = physical_now_ms.max(self.wall_ms).max(remote.wall_ms);
-        let next_logical = if next_wall == self.wall_ms && next_wall == remote.wall_ms {
-            self.logical
-                .max(remote.logical)
-                .checked_add(1)
-                .ok_or(SyncError::LogicalOverflow)?
-        } else if next_wall == self.wall_ms {
-            self.logical
-                .checked_add(1)
-                .ok_or(SyncError::LogicalOverflow)?
-        } else if next_wall == remote.wall_ms {
-            remote
-                .logical
-                .checked_add(1)
-                .ok_or(SyncError::LogicalOverflow)?
+        let latest = (self.wall_ms, self.logical).max((remote.wall_ms, remote.logical));
+        Ok(self.after(latest, physical_now_ms))
+    }
+
+    /// This node's first clock after both `latest` and `physical_now_ms`. A full logical counter
+    /// carries into the next millisecond. Failing instead would let one accepted clock with a
+    /// full counter, up to the drift bound ahead, stop every node that observed it until physical
+    /// time caught up.
+    fn after(&self, latest: (u64, u16), physical_now_ms: u64) -> Self {
+        let (wall_ms, logical) = latest;
+        let (wall_ms, logical) = if physical_now_ms > wall_ms {
+            (physical_now_ms, 0)
         } else {
-            0
+            logical
+                .checked_add(1)
+                .map_or((wall_ms.saturating_add(1), 0), |next| (wall_ms, next))
         };
-        Ok(Self {
-            wall_ms: next_wall,
-            logical: next_logical,
-            node_id: self.node_id,
-        })
+        Self::new(wall_ms, logical, self.node_id)
     }
 }
 
@@ -1512,7 +1491,7 @@ mod tests {
     #[test]
     fn hlc_maintains_monotonicity_and_rejects_excessive_drift() {
         let c0 = Hlc::new(1_000, 0, 1);
-        let c1 = c0.tick_local(1_000).expect("same ms logical increment");
+        let c1 = c0.tick_local(1_000);
         assert_eq!(c1.logical, 1);
         assert!(c1 > c0);
 
@@ -1527,16 +1506,44 @@ mod tests {
             Err(SyncError::ClockDriftExceeded { .. })
         ));
 
-        let saturated = Hlc::new(5, u16::MAX, 1);
-        assert!(matches!(
-            saturated.tick_local(5),
-            Err(SyncError::LogicalOverflow)
-        ));
         assert!(
             Hlc::new(0, 0, 1)
                 .observe_remote(&Hlc::new(0, 0, 2), u64::MAX, 10)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn full_logical_counter_carries_into_the_next_millisecond() {
+        let full = Hlc::new(50, u16::MAX, 1);
+        assert_eq!(full.tick_local(50), Hlc::new(51, 0, 1));
+        assert_eq!(full.tick_local(7), Hlc::new(51, 0, 1));
+        assert_eq!(full.tick_local(60), Hlc::new(60, 0, 1));
+
+        let behind = Hlc::new(10, 3, 2);
+        let next = behind.observe_remote(&full, 20, 100).expect("within drift");
+        assert_eq!(next, Hlc::new(51, 0, 2));
+        assert!(next > full && next > behind);
+    }
+
+    /// One client may hold a clock at the drift bound with a full counter. It must not stop
+    /// anyone else from writing.
+    #[test]
+    fn a_full_counter_from_one_client_does_not_block_the_others() {
+        let mut engine = engine();
+        let ahead = Hlc::new(NOW + 60_000, u16::MAX, 9);
+        engine
+            .apply_push(
+                "a",
+                &[mutation("a", 1, "t-1", ahead, Some(json!({"v": 1})))],
+                NOW,
+            )
+            .expect("within drift");
+        for id in 1..=3 {
+            let write = mutation("b", id, "t-2", Hlc::new(NOW, 0, 2), Some(json!({"v": id})));
+            engine.apply_push("b", &[write], NOW).expect("honest push");
+        }
+        assert_eq!(engine.client_watermark("b").expect("watermark"), 3);
     }
 
     #[test]

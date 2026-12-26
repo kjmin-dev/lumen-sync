@@ -64,20 +64,20 @@ Every frame begins with an 8-byte header:
 
 `lumen-sync-server` accepts one frame per `POST /v1/sync` (`Content-Type: application/octet-stream`) and answers with one frame (`push` → `pushAck`, `pullRequest` → `pullDelta`, `ping` → `pong`, `presence` → the same `presence`, also fanned out to WebSocket sessions in the room). Rejections are JSON `{code, message}`:
 
-| Status | `code`                                                                                                                           |
-| ------ | -------------------------------------------------------------------------------------------------------------------------------- |
-| 400    | `invalid_frame`, `invalid_json`, `unexpected_frame`, `bad_body`, `not_websocket`, `unsupported_subprotocol`                      |
-| 401    | `unauthorized` (with `WWW-Authenticate: Bearer`)                                                                                 |
-| 403    | `origin_not_allowed`, `client_forbidden`                                                                                         |
-| 404    | `not_found`                                                                                                                      |
-| 405    | `method_not_allowed`                                                                                                             |
-| 408    | `body_timeout`                                                                                                                   |
-| 409    | `version_ahead`, `authority_mismatch`                                                                                            |
-| 413    | `payload_too_large` (body), `limit_exceeded` (push or presence limits)                                                           |
-| 415    | `unsupported_media_type`                                                                                                         |
-| 422    | `invalid_push`, `mutation_gap`, `clock_drift_exceeded`, `logical_overflow`, `invalid_presence`, `invalid_shape`, `session_bound` |
-| 426    | `unsupported_websocket_version`                                                                                                  |
-| 500    | `storage`, `corrupt_row`, `unsupported_schema`, `policy_failed`, `poisoned`, `internal`                                          |
+| Status | `code`                                                                                                       |
+| ------ | ------------------------------------------------------------------------------------------------------------ |
+| 400    | `invalid_frame`, `invalid_json`, `unexpected_frame`, `bad_body`, `not_websocket`, `unsupported_subprotocol`  |
+| 401    | `unauthorized` (with `WWW-Authenticate: Bearer`)                                                             |
+| 403    | `origin_not_allowed`, `client_forbidden`                                                                     |
+| 404    | `not_found`                                                                                                  |
+| 405    | `method_not_allowed`                                                                                         |
+| 408    | `body_timeout`                                                                                               |
+| 409    | `version_ahead`, `authority_mismatch`                                                                        |
+| 413    | `payload_too_large` (body), `limit_exceeded` (push or presence limits)                                       |
+| 415    | `unsupported_media_type`                                                                                     |
+| 422    | `invalid_push`, `mutation_gap`, `clock_drift_exceeded`, `invalid_presence`, `invalid_shape`, `session_bound` |
+| 426    | `unsupported_websocket_version`                                                                              |
+| 500    | `storage`, `corrupt_row`, `unsupported_schema`, `policy_failed`, `poisoned`, `internal`                      |
 
 A rejected push changes nothing: no rows, watermark, version, or authority clock.
 
@@ -109,7 +109,7 @@ A rejected push changes nothing: no rows, watermark, version, or authority clock
 
 ## 5. Authority storage rules
 
-`sync_rows` stores, per `(table_name, row_id)`, the visible fields (`data_json`), a `deleted` flag, and conflict clocks (`clocks_json`): the clock owning each field, the newest accepted upsert, and the newest accepted delete (tombstone). Clocks compare by the full `(wallMs, logical, nodeId)` order, so `nodeId` must be unique per replica.
+`sync_rows` stores, per `(table_name, row_id)`, the visible fields (`data_json`), a `deleted` flag, and conflict clocks (`clocks_json`): the clock owning each field, the newest accepted upsert, and the newest accepted delete (tombstone). Clocks compare by the full `(wallMs, logical, nodeId)` order, so `nodeId` must be unique per replica. The logical counter is 16 bits; a full one carries into the next millisecond, so a clock with a full counter never stops the nodes that observe it.
 
 1. An upsert at clock $h$ is ignored entirely when $h \le$ tombstone. Otherwise each patched field is written only if $h$ is newer than that field's clock, so concurrent edits to different fields both survive.
 2. A delete at clock $d$ newer than the tombstone becomes the tombstone and drops every field whose clock is older than $d$. Fields written after $d$ survive and keep the row visible.
@@ -149,7 +149,7 @@ Given base state $B_v$ at `serverVersion` $v$ and pending local queue $P = [m_1,
 1. Local UI queries read $\text{project}(B_v, P)$.
 2. Upon receiving `PullDelta(v', w, records)` where $w$ is the server's `lastMutationId` for this `clientId`:
    - Ignore records with `serverVersion` $\le v$ (an out-of-order response never moves the base backwards) and apply the rest in ascending `serverVersion` order onto $B_v \to B_{v'}$.
-   - Advance each record's clock into the replica HLC without the drift bound (the authority already enforced it), so later local writes order after state the replica has seen.
+   - Advance each record's clock into the replica HLC without the drift bound (the authority already enforced it), so later local writes order after state the replica has seen. This happens before the base changes, and a page is applied whole or not at all: the next page would skip rows a half-applied one lost.
    - Retire confirmed prefix $P' = \{ m \in P \mid m.\text{mutationId} > \max(w, w_{prev}) \}$. Push acknowledgements never retire mutations; only a pull does, because only a pull carries the rows they produced. For the same reason only the last page of a pull (`hasMore` false) retires anything: the rows an acknowledged mutation produced may sit on a later page.
    - Recompute $\text{project}(B_{v'}, P')$ in one synchronous pass before notifying `useSyncExternalStore` subscribers, preventing intermediate UI tearing. `queryTable` reuses the previous snapshot array and row objects whenever a table's visible content is unchanged, so unrelated writes and confirmations of already-projected values do not re-render.
 

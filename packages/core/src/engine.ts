@@ -483,7 +483,8 @@ export class SyncEngine {
    * order never move the base backwards, and a partial page (`hasMore`) retires nothing.
    *
    * Returns `resync` instead, applying nothing, when the page comes from another authority or
-   * the replica is behind the authority's compaction horizon (see `ResyncReason`).
+   * the replica is behind the authority's compaction horizon (see `ResyncReason`). Throws on a
+   * malformed page, which leaves the replica unchanged: pull again from `pullCursor()`.
    */
   rebase(bundle: PullBundle, receivedAtMs = Date.now()): RebaseOutcome {
     if (this.resync) return this.rebaseResync(bundle, receivedAtMs);
@@ -512,6 +513,7 @@ export class SyncEngine {
       return 'resync';
     }
 
+    this.observeAll(fresh, receivedAtMs);
     const upserts: StoredRow[] = [];
     const deletes: RowKey[] = [];
     for (const rec of fresh) {
@@ -520,7 +522,6 @@ export class SyncEngine {
         if (rec.deleted) deletes.push({ table: rec.table, rowId: rec.rowId });
         else upserts.push({ table: rec.table, rowId: rec.rowId, data: rec.data });
       }
-      this.clock.observeAuthoritative(rec.hlc, receivedAtMs);
     }
     if (bundle.authorityId !== undefined) this.authority = bundle.authorityId;
     if (bundle.viewId !== undefined) this.viewId = bundle.viewId;
@@ -590,9 +591,9 @@ export class SyncEngine {
       return 'resync';
     }
     r.horizon = Math.max(r.horizon, horizon);
+    this.observeAll(fresh, receivedAtMs);
     for (const rec of fresh) {
       setRow(r.staging, rec.table, rec.rowId, rec.deleted ? null : rec.data);
-      this.clock.observeAuthoritative(rec.hlc, receivedAtMs);
     }
     r.cursor = Math.max(r.cursor, bundle.serverVersion);
     if (bundle.hasMore === true) return 'applied';
@@ -622,6 +623,14 @@ export class SyncEngine {
     this.recordReplace();
     this.emit();
     return 'applied';
+  }
+
+  /**
+   * Advances the clock past every record of a page. Runs before the page touches the base: a page
+   * applied in part would be skipped by the next one, and its missing rows never sent again.
+   */
+  private observeAll(records: readonly AuthoritativeDelta[], receivedAtMs: number): void {
+    for (const rec of records) this.clock.observeAuthoritative(rec.hlc, receivedAtMs);
   }
 
   /** Retires pending mutations up to the authority's watermark for this client. */

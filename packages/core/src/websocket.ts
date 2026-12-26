@@ -1,4 +1,4 @@
-import type { SyncEngine } from './engine.js';
+import type { RebaseOutcome, SyncEngine } from './engine.js';
 import { type PeerPresence, PresenceRoom } from './presence.js';
 import { AUTHORITY_RESET_CODES, chunk, DEFAULT_PUSH_BATCH } from './transport.js';
 import { decodeFrame, encodeFrame, type PresenceState, type SyncFrame } from './wire.js';
@@ -288,18 +288,26 @@ export class WebSocketSyncClient {
     }
     switch (frame.kind) {
       case 'pullDelta': {
-        const outcome = this.engine.rebase(
-          {
-            serverVersion: frame.serverVersion,
-            lastMutationId: frame.lastMutationId,
-            records: frame.records,
-            hasMore: frame.hasMore,
-            authorityId: frame.authorityId,
-            compactedThrough: frame.compactedThrough,
-            viewId: frame.viewId,
-          },
-          this.now(),
-        );
+        let outcome: RebaseOutcome;
+        try {
+          outcome = this.engine.rebase(
+            {
+              serverVersion: frame.serverVersion,
+              lastMutationId: frame.lastMutationId,
+              records: frame.records,
+              hasMore: frame.hasMore,
+              authorityId: frame.authorityId,
+              compactedThrough: frame.compactedThrough,
+              viewId: frame.viewId,
+            },
+            this.now(),
+          );
+        } catch (error: unknown) {
+          // Later pages build on this one, so the session must not go on without it.
+          this.recordError('invalid_frame', error instanceof Error ? error.message : String(error));
+          this.dropSocket('invalid page');
+          return;
+        }
         if (outcome === 'resync') {
           this.restartForResync(`resync (${this.engine.getStatus().resyncing ?? 'base'})`);
           return;

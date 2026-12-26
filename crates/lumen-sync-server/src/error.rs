@@ -51,7 +51,6 @@ impl From<SyncError> for ApiError {
             SyncError::ClientForbidden { .. } => StatusCode::FORBIDDEN,
             SyncError::LimitExceeded(_) => StatusCode::PAYLOAD_TOO_LARGE,
             SyncError::ClockDriftExceeded { .. }
-            | SyncError::LogicalOverflow
             | SyncError::InvalidPush(_)
             | SyncError::InvalidShape(_)
             | SyncError::MutationGap { .. } => StatusCode::UNPROCESSABLE_ENTITY,
