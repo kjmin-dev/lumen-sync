@@ -1,0 +1,86 @@
+[
+  {
+    "name": "an empty where takes the table",
+    "op": null,
+    "field": null,
+    "value": null,
+    "matches": ["a", "b", "c"]
+  },
+  { "name": "eq on a string", "field": "project", "op": "eq", "value": "p1", "matches": ["a"] },
+  {
+    "name": "eq treats 1 and 1.0 as one number",
+    "field": "rank",
+    "op": "eq",
+    "value": 1.0,
+    "matches": ["a"]
+  },
+  { "name": "eq never converts types", "field": "rank", "op": "eq", "value": "1", "matches": [] },
+  {
+    "name": "eq null takes null and missing fields",
+    "field": "note",
+    "op": "eq",
+    "value": null,
+    "matches": ["b", "c"]
+  },
+  {
+    "name": "ne takes missing fields",
+    "field": "note",
+    "op": "ne",
+    "value": "x",
+    "matches": ["b", "c"]
+  },
+  { "name": "eq on a boolean", "field": "done", "op": "eq", "value": false, "matches": ["b"] },
+  {
+    "name": "lt on numbers skips other types",
+    "field": "rank",
+    "op": "lt",
+    "value": 10,
+    "matches": ["a", "b"]
+  },
+  { "name": "lte includes the bound", "field": "rank", "op": "lte", "value": 1, "matches": ["a"] },
+  { "name": "gt on numbers", "field": "rank", "op": "gt", "value": 1, "matches": ["b"] },
+  {
+    "name": "gte on strings",
+    "field": "project",
+    "op": "gte",
+    "value": "p2",
+    "matches": ["b", "c"]
+  },
+  {
+    "name": "strings order by UTF-16 code unit",
+    "field": "project",
+    "op": "gt",
+    "value": "\ud83d\ude00",
+    "matches": ["c"]
+  },
+  { "name": "booleans have no order", "field": "done", "op": "gte", "value": false, "matches": [] },
+  { "name": "null has no order", "field": "note", "op": "lte", "value": null, "matches": [] },
+  {
+    "name": "in takes any listed value",
+    "field": "project",
+    "op": "in",
+    "value": ["p1", "p2"],
+    "matches": ["a", "b"]
+  },
+  {
+    "name": "in with null takes missing fields",
+    "field": "note",
+    "op": "in",
+    "value": [null],
+    "matches": ["b", "c"]
+  },
+  {
+    "name": "in with nothing takes nothing",
+    "field": "project",
+    "op": "in",
+    "value": [],
+    "matches": []
+  },
+  {
+    "name": "id is the row id, not a field",
+    "field": "id",
+    "op": "eq",
+    "value": "a",
+    "matches": ["a"]
+  }
+]
