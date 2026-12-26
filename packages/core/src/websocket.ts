@@ -140,6 +140,8 @@ export class WebSocketSyncClient {
   private sentEpoch = 0;
   /** `subscriptionEpoch` the current socket subscribed with. */
   private subscribedEpoch = 0;
+  /** Cursor that the next page of the current socket continues from. */
+  private pageCursor = 0;
   /** The authority refused something this client sent, and no session has outlived it yet. */
   private refused = false;
   /** Resyncs started since the last complete page. */
@@ -283,12 +285,7 @@ export class WebSocketSyncClient {
       if (this.socket !== ws) return;
       this.lastInboundMs = this.now();
       this.update({ connection: 'open', sessions: this.snapshot.sessions + 1 });
-      this.send({
-        kind: 'pullRequest',
-        clientId: this.engine.clientId,
-        sinceVersion: this.engine.pullCursor(),
-        shape: this.engine.shape,
-      });
+      this.requestPage();
       for (const state of this.ownPresence.values()) this.send({ kind: 'presence', state });
       this.flushPending();
       this.startHeartbeat();
@@ -337,6 +334,8 @@ export class WebSocketSyncClient {
               authorityId: frame.authorityId,
               compactedThrough: frame.compactedThrough,
               viewId: frame.viewId,
+              clock: frame.clock,
+              sinceVersion: this.pageCursor,
             },
             this.now(),
           );
@@ -350,7 +349,15 @@ export class WebSocketSyncClient {
           this.restartForResync(`resync (${this.engine.getStatus().resyncing ?? 'base'})`);
           return;
         }
-        if (!frame.hasMore && this.engine.getStatus().resyncing === null) {
+        if (outcome === 'stale') {
+          // Something else (an HTTP round) restarted the replica's pull: subscribe from there.
+          this.closeSocket(1000, 'stale page');
+          this.connect();
+          return;
+        }
+        this.pageCursor = frame.serverVersion;
+        if (frame.hasMore) this.requestPage();
+        else if (this.engine.getStatus().resyncing === null) {
           this.resyncStreak = 0;
           // Pages arrive before the authority answers what was sent, so after a refusal they do
           // not show that this session gets any further than the last one.
@@ -392,6 +399,17 @@ export class WebSocketSyncClient {
         this.recordError('unexpected_frame', `authority sent ${frame.kind}`);
         this.dropSocket('unexpected frame');
     }
+  }
+
+  /** Subscribes, or continues a catch-up: the authority sends one partial page per request. */
+  private requestPage(): void {
+    this.pageCursor = this.engine.pullCursor();
+    this.send({
+      kind: 'pullRequest',
+      clientId: this.engine.clientId,
+      sinceVersion: this.pageCursor,
+      shape: this.engine.shape,
+    });
   }
 
   private flushPending(): void {

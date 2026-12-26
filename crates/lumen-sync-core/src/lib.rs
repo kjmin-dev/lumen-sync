@@ -26,6 +26,14 @@ pub const SCHEMA_VERSION: i64 = 3;
 /// Rejections remembered per client, so a retry whose first answer was lost reports them again.
 const MAX_STORED_REJECTIONS: usize = 256;
 
+/// Stored bytes after which a pull page ends, whatever its record limit. A page is one message: it
+/// must fit in memory once per session, and reach a slow replica before its write times out. The
+/// first row always fits, so every page makes progress.
+pub const DEFAULT_PAGE_BYTES: usize = 1024 * 1024;
+
+/// Rough size of a record on the wire besides its names and data.
+const ROW_OVERHEAD_BYTES: usize = 128;
+
 /// Pages of rows one pull may scan while none of them is visible to the replica.
 const MAX_HIDDEN_SCANS: usize = 16;
 
@@ -216,6 +224,16 @@ pub struct PushReceipt {
     pub rejections: Vec<Rejection>,
 }
 
+/// The authority's physical clock when it answered, and how far ahead of it a mutation may be. A
+/// replica whose own clock runs further ahead corrects itself from this: the authority would refuse
+/// everything it writes (`docs/design.md` §6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthorityClock {
+    pub now_ms: u64,
+    pub max_drift_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PresenceState {
@@ -251,8 +269,8 @@ pub enum SyncFrame {
         shape: Option<Shape>,
     },
     /// One page of authoritative rows. `server_version` is the version the replica has caught up
-    /// to after applying `records`; when `has_more` is set the replica must keep pulling from it
-    /// and must not retire pending mutations against `last_mutation_id` (see `docs/design.md` §6).
+    /// to after applying `records`; when `has_more` is set the replica must request the next page
+    /// from it, on streaming transports too, and must not retire pending mutations against `last_mutation_id` (see `docs/design.md` §6).
     PullDelta {
         server_version: u64,
         last_mutation_id: u64,
@@ -265,6 +283,7 @@ pub enum SyncFrame {
         /// Identifies the set of rows the page was filtered to (empty: unfiltered). A replica
         /// that sees it change must rebuild its base (`docs/design.md` §8).
         view_id: String,
+        clock: AuthorityClock,
     },
     Presence {
         state: PresenceState,
@@ -562,6 +581,7 @@ pub struct PullPage {
     pub compacted_through: u64,
     /// Identifies the set of rows the page was filtered to; empty when unfiltered.
     pub view_id: String,
+    pub clock: AuthorityClock,
 }
 
 impl From<PullPage> for SyncFrame {
@@ -574,6 +594,7 @@ impl From<PullPage> for SyncFrame {
             authority_id: page.authority_id,
             compacted_through: page.compacted_through,
             view_id: page.view_id,
+            clock: page.clock,
         }
     }
 }
@@ -594,6 +615,7 @@ pub struct SqliteAuthorityEngine {
     clock: Hlc,
     max_drift_ms: u64,
     limits: PushLimits,
+    page_bytes: usize,
     authority_id: String,
     policy: Option<Arc<dyn Policy>>,
 }
@@ -626,6 +648,7 @@ impl SqliteAuthorityEngine {
             clock: Hlc::new(0, 0, node_id),
             max_drift_ms,
             limits: PushLimits::default(),
+            page_bytes: DEFAULT_PAGE_BYTES,
             authority_id,
             policy: None,
         })
@@ -741,6 +764,12 @@ impl SqliteAuthorityEngine {
     /// Replaces the default [`PushLimits`].
     pub fn with_limits(mut self, limits: PushLimits) -> Self {
         self.limits = limits;
+        self
+    }
+
+    /// Replaces [`DEFAULT_PAGE_BYTES`].
+    pub const fn with_page_bytes(mut self, page_bytes: usize) -> Self {
+        self.page_bytes = page_bytes;
         self
     }
 
@@ -938,8 +967,8 @@ impl SqliteAuthorityEngine {
     /// Every row changed after `since_version`, unpaged and unfiltered: the policy does not
     /// apply. Use [`Self::pull_as`] for serving replicas.
     pub fn pull_since(&self, since_version: u64) -> Result<Vec<DeltaRecord>, SyncError> {
-        let rows = read_rows(&self.conn, since_version, None)?;
-        Ok(rows.into_iter().map(|row| row.record).collect())
+        let scan = read_rows(&self.conn, since_version, None)?;
+        Ok(scan.rows.into_iter().map(|row| row.record).collect())
     }
 
     /// [`pull_as`](Self::pull_as) for an anonymous caller that wants every row.
@@ -948,6 +977,7 @@ impl SqliteAuthorityEngine {
         client_id: &str,
         since_version: u64,
         limit: usize,
+        physical_now_ms: u64,
     ) -> Result<PullPage, SyncError> {
         self.pull_as(
             &Principal::anonymous(),
@@ -955,11 +985,12 @@ impl SqliteAuthorityEngine {
             since_version,
             None,
             limit,
+            physical_now_ms,
         )
     }
 
-    /// Reads one page of at most `limit` rows changed after `since_version`, together with the
-    /// version and the client's watermark, inside one read transaction.
+    /// Reads one page of at most `limit` rows (and about [`DEFAULT_PAGE_BYTES`]) changed after
+    /// `since_version`, together with the version and the client's watermark, inside one read transaction.
     ///
     /// Only rows `principal` may read and `shape` selects are included. A row that stopped being
     /// one of them since `since_version` is included as deleted, without data.
@@ -974,6 +1005,7 @@ impl SqliteAuthorityEngine {
         since_version: u64,
         shape: Option<&Shape>,
         limit: usize,
+        physical_now_ms: u64,
     ) -> Result<PullPage, SyncError> {
         if let Some(shape) = shape {
             shape.validate(&self.limits)?;
@@ -997,14 +1029,13 @@ impl SqliteAuthorityEngine {
         let mut has_more = true;
         let mut records = Vec::new();
         for _ in 0..MAX_HIDDEN_SCANS {
-            let mut rows = read_rows(&tx, server_version, Some(limit + 1))?;
-            has_more = rows.len() > limit;
-            rows.truncate(limit);
-            server_version = match rows.last() {
+            let scan = read_rows(&tx, server_version, Some((limit, self.page_bytes)))?;
+            has_more = scan.has_more;
+            server_version = match scan.rows.last() {
                 Some(last) if has_more => last.record.server_version,
                 _ => current,
             };
-            for row in rows {
+            for row in scan.rows {
                 match view.judge(&row.candidate(), since_version)? {
                     Visibility::Row => records.push(row.record),
                     Visibility::Removed => records.push(DeltaRecord {
@@ -1028,6 +1059,10 @@ impl SqliteAuthorityEngine {
             authority_id: self.authority_id.clone(),
             compacted_through,
             view_id,
+            clock: AuthorityClock {
+                now_ms: physical_now_ms,
+                max_drift_ms: self.max_drift_ms,
+            },
         })
     }
 }
@@ -1106,11 +1141,18 @@ impl StoredRow {
     }
 }
 
+struct Scan {
+    rows: Vec<ScannedRow>,
+    /// Rows after the last one were left out.
+    has_more: bool,
+}
+
+/// Rows changed after `since_version`, up to `(rows, bytes)` of them, and always at least one.
 fn read_rows(
     conn: &Connection,
     since_version: u64,
-    limit: Option<usize>,
-) -> Result<Vec<ScannedRow>, SyncError> {
+    limit: Option<(usize, usize)>,
+) -> Result<Scan, SyncError> {
     let mut stmt = conn.prepare_cached(
         "SELECT server_version, table_name, row_id, deleted, data_json, clocks_json,
                 first_version, left_json
@@ -1120,8 +1162,10 @@ fn read_rows(
          LIMIT ?2",
     )?;
     // SQLite treats a negative LIMIT as "no limit".
-    let limit = limit.map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX));
-    let rows = stmt.query_map(params![since_version as i64, limit], |r| {
+    let fetch = limit.map_or(-1, |(rows, _)| {
+        i64::try_from(rows.saturating_add(1)).unwrap_or(i64::MAX)
+    });
+    let rows = stmt.query_map(params![since_version as i64, fetch], |r| {
         Ok((
             r.get::<_, i64>(0)? as u64,
             r.get::<_, String>(1)?,
@@ -1135,6 +1179,7 @@ fn read_rows(
     })?;
 
     let mut out = Vec::new();
+    let mut bytes = 0_usize;
     for row in rows {
         let (
             server_version,
@@ -1146,6 +1191,16 @@ fn read_rows(
             first_version,
             left_json,
         ) = row?;
+        bytes += table.len() + row_id.len() + data_json.len() + ROW_OVERHEAD_BYTES;
+        if let Some((max_rows, max_bytes)) = limit
+            && !out.is_empty()
+            && (out.len() >= max_rows || bytes > max_bytes)
+        {
+            return Ok(Scan {
+                rows: out,
+                has_more: true,
+            });
+        }
         let clocks: RowClocks = parse_stored(&table, &row_id, &clocks_json)?;
         let state = RowState {
             data: Map::new(),
@@ -1170,7 +1225,10 @@ fn read_rows(
             left,
         });
     }
-    Ok(out)
+    Ok(Scan {
+        rows: out,
+        has_more: false,
+    })
 }
 
 /// Schema 3 layout. `committed_ms` and the partial tombstone index serve
@@ -1596,6 +1654,10 @@ mod tests {
             authority_id: "a1".to_owned(),
             compacted_through: 1,
             view_id: String::new(),
+            clock: AuthorityClock {
+                now_ms: 7,
+                max_drift_ms: 5,
+            },
         })
         .expect("json");
         assert_eq!(
@@ -1603,7 +1665,7 @@ mod tests {
             json!({
                 "kind": "pullDelta", "serverVersion": 3, "lastMutationId": 2, "records": [],
                 "hasMore": false, "authorityId": "a1", "compactedThrough": 1,
-                "viewId": ""
+                "viewId": "", "clock": {"nowMs": 7, "maxDriftMs": 5}
             })
         );
     }
@@ -1938,6 +2000,38 @@ mod tests {
         assert_eq!(engine.client_watermark("c1").expect("mark"), 0);
     }
 
+    #[test]
+    fn pages_end_early_once_they_hold_enough_bytes() {
+        let mut engine = engine().with_page_bytes(1_000);
+        let sizes = [300, 300, 300, 5_000, 10, 10];
+        let push: Vec<_> = (1..)
+            .zip(sizes)
+            .map(|(id, size)| {
+                let patch = json!({"v": "x".repeat(size)});
+                mutation(
+                    "c1",
+                    id,
+                    &format!("r{id}"),
+                    Hlc::new(NOW, 0, 1),
+                    Some(patch),
+                )
+            })
+            .collect();
+        engine.apply_push("c1", &push, NOW).expect("push");
+        let (mut since, mut pages) = (0, Vec::new());
+        loop {
+            let page = engine.pull("c1", since, 100, NOW).expect("page");
+            pages.push(page.records.len());
+            since = page.server_version;
+            if !page.has_more {
+                break;
+            }
+        }
+        // A row larger than a page still gets one of its own.
+        assert_eq!(pages, [2, 1, 1, 2]);
+        assert_eq!(since, 6);
+    }
+
     /// Failing the push would leave the mutation at the head of the client's queue for good.
     #[test]
     fn a_mutation_the_authority_cannot_store_is_consumed_and_reported() {
@@ -2012,7 +2106,7 @@ mod tests {
         let mut seen = Vec::new();
         let mut pages = Vec::new();
         loop {
-            let page = engine.pull("c1", since, 3).expect("page");
+            let page = engine.pull("c1", since, 3, NOW).expect("page");
             assert!(page.records.len() <= 3);
             assert!(page.server_version > since || !page.has_more);
             seen.extend(page.records.iter().map(|r| r.row_id.clone()));
@@ -2026,7 +2120,7 @@ mod tests {
         assert_eq!(pages, [(4, true, 8), (7, true, 8), (8, false, 8)]);
         assert_eq!(pages.last().map(|p| p.0), Some(8));
 
-        let caught_up = engine.pull("c1", 8, 3).expect("caught up");
+        let caught_up = engine.pull("c1", 8, 3, NOW).expect("caught up");
         assert_eq!(
             caught_up,
             PullPage {
@@ -2037,13 +2131,17 @@ mod tests {
                 authority_id: engine.authority_id().to_owned(),
                 compacted_through: 0,
                 view_id: String::new(),
+                clock: AuthorityClock {
+                    now_ms: NOW,
+                    max_drift_ms: 60_000,
+                },
             }
         );
-        let exact = engine.pull("c1", 5, 3).expect("exact fit");
+        let exact = engine.pull("c1", 5, 3, NOW).expect("exact fit");
         assert_eq!(exact.records.len(), 3);
         assert!(!exact.has_more, "a page that ends at the head is complete");
 
-        let ahead = engine.pull("c1", 9, 3).expect_err("ahead");
+        let ahead = engine.pull("c1", 9, 3, NOW).expect_err("ahead");
         assert_eq!(ahead.code(), "version_ahead");
     }
 
@@ -2291,7 +2389,7 @@ mod tests {
             .expect_err("foreign authority");
         assert_eq!(err.code(), "authority_mismatch");
 
-        let page = reopened.pull("c1", 0, 10).expect("pull");
+        let page = reopened.pull("c1", 0, 10, NOW).expect("pull");
         assert_eq!(
             (page.authority_id.as_str(), page.compacted_through),
             (id.as_str(), 0)
@@ -2410,7 +2508,7 @@ mod tests {
             "versions never move"
         );
         assert_eq!(engine.compacted_through().expect("horizon"), 5);
-        let page = engine.pull("c2", 0, 10).expect("full pull");
+        let page = engine.pull("c2", 0, 10, NOW).expect("full pull");
         assert_eq!(page.compacted_through, 5);
         assert_eq!(
             page.records

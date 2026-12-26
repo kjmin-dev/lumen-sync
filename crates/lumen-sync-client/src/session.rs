@@ -344,13 +344,18 @@ impl Session {
         self.subscribed_epoch = engine.subscription_epoch();
         self.snapshot.connection = ConnectionState::Open;
         self.snapshot.sessions += 1;
+        self.request_page(engine);
+        self.resend_presence(engine);
+        self.flush(engine);
+    }
+
+    /// Subscribes, or continues a catch-up: the authority sends one partial page per request.
+    fn request_page(&mut self, engine: &SyncEngine) {
         self.send(&SyncFrame::PullRequest {
             since_version: engine.pull_cursor(),
             client_id: engine.client_id().to_owned(),
             shape: engine.shape().cloned(),
         });
-        self.resend_presence(engine);
-        self.flush(engine);
     }
 
     fn on_heartbeat(&mut self, engine: &SyncEngine, now_ms: u64) {
@@ -374,6 +379,7 @@ impl Session {
                 authority_id,
                 compacted_through,
                 view_id,
+                clock,
             } => {
                 let page = PullPage {
                     server_version,
@@ -383,11 +389,14 @@ impl Session {
                     authority_id,
                     compacted_through,
                     view_id,
+                    clock,
                 };
                 match engine.rebase(page, now_ms) {
                     Ok(RebaseOutcome::Resync) => self.restart_for_resync(engine),
                     Ok(RebaseOutcome::Applied) => {
-                        if !has_more {
+                        if has_more {
+                            self.request_page(engine);
+                        } else {
                             self.resync_streak = 0;
                             // Pages arrive before the authority answers what was sent, so after
                             // a refusal they do not show that this session gets any further.
@@ -599,7 +608,7 @@ fn millis(duration: Duration) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use lumen_sync_core::{PushReceipt, Shape};
+    use lumen_sync_core::{AuthorityClock, PushReceipt, Shape};
     use serde_json::json;
 
     use super::*;
@@ -651,14 +660,22 @@ mod tests {
     }
 
     fn delta(version: u64, last_mutation_id: u64, authority: &str) -> SyncFrame {
+        page(version, last_mutation_id, authority, false)
+    }
+
+    fn page(version: u64, last_mutation_id: u64, authority: &str, has_more: bool) -> SyncFrame {
         SyncFrame::PullDelta {
             server_version: version,
             last_mutation_id,
             records: vec![],
-            has_more: false,
+            has_more,
             authority_id: authority.to_owned(),
             compacted_through: 0,
             view_id: String::new(),
+            clock: AuthorityClock {
+                now_ms: NOW,
+                max_drift_ms: 60_000,
+            },
         }
     }
 
@@ -737,6 +754,21 @@ mod tests {
         session.handle(&mut engine, Event::Opened { conn: 1 }, NOW);
         let pushed = pushed_ids(&drain(&mut session).1);
         assert_eq!(pushed, [vec![1, 2], vec![3], vec![4], vec![5]]);
+    }
+
+    #[test]
+    fn a_partial_page_is_followed_by_a_request_for_the_next() {
+        let (mut engine, mut session) = setup();
+        open(&mut engine, &mut session);
+        session.handle(&mut engine, message(1, &page(4, 0, "x", true)), NOW);
+        let next = SyncFrame::PullRequest {
+            since_version: 4,
+            client_id: "c-test".to_owned(),
+            shape: None,
+        };
+        assert_eq!(drain(&mut session).1, [next]);
+        session.handle(&mut engine, message(1, &page(5, 0, "x", false)), NOW);
+        assert_eq!(session.take_actions(), []);
     }
 
     /// The first page of a session arrives before the answer to its pushes, so it must not reset

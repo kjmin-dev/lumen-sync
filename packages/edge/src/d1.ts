@@ -1,5 +1,6 @@
 import type { D1Database, D1PreparedStatement } from '@cloudflare/workers-types';
 import {
+  type AuthorityClock,
   compareHlc,
   type HlcTimestamp,
   type MutationRejection,
@@ -13,6 +14,7 @@ import {
   applyMutation,
   clientBindings,
   type CompactionResult,
+  cutPage,
   MIGRATE_2_TO_3,
   PULL_ROWS,
   type PullQueryRow,
@@ -22,7 +24,7 @@ import {
   UPSERT_CLIENT,
   visibleRecords,
 } from './authority.js';
-import { DEFAULT_PUSH_LIMITS, type PushLimits } from './config.js';
+import { DEFAULT_EDGE_CONFIG, DEFAULT_PUSH_LIMITS, type PushLimits } from './config.js';
 import { EdgeAuthorityError } from './errors.js';
 import {
   absentRowState,
@@ -60,6 +62,7 @@ export interface D1AuthorityOptions {
   readonly nodeId?: number;
   readonly maxDriftMs?: number;
   readonly maxPullRecords?: number;
+  readonly maxPullBytes?: number;
   readonly limits?: PushLimits;
   /** Mutator hooks and read authorization; without one every caller may write and read all. */
   readonly policy?: SyncPolicy | null;
@@ -133,6 +136,7 @@ export class D1Authority implements SyncTransport {
   private readonly db: D1Database;
   private readonly maxDriftMs: number;
   private readonly maxPullRecords: number;
+  private readonly maxPullBytes: number;
   private readonly limits: PushLimits;
   private readonly policy: SyncPolicy | null;
   private clock: HlcTimestamp;
@@ -143,6 +147,7 @@ export class D1Authority implements SyncTransport {
     const nodeId = options.nodeId ?? 1;
     this.maxDriftMs = options.maxDriftMs ?? 60_000;
     this.maxPullRecords = Math.max(1, options.maxPullRecords ?? 1_000);
+    this.maxPullBytes = options.maxPullBytes ?? DEFAULT_EDGE_CONFIG.maxPullBytes;
     this.limits = options.limits ?? DEFAULT_PUSH_LIMITS;
     this.policy = options.policy ?? null;
     this.clock = { wallMs: 0, logical: 0, nodeId };
@@ -509,7 +514,8 @@ export class D1Authority implements SyncTransport {
     shape: Shape | null = null,
     principal: Principal = ANONYMOUS,
     limit = this.maxPullRecords,
-  ): Promise<PullBundle> {
+    physicalNowMs = Date.now(),
+  ): Promise<PullBundle & { readonly clock: AuthorityClock }> {
     await this.ensureSchema();
     validateShape(shape, this.limits);
     const view = new View(this.policy, principal, shape);
@@ -538,8 +544,7 @@ export class D1Authority implements SyncTransport {
     const client = parseClient((results[1]?.results as StoredClientRow[] | undefined)?.[0]);
     checkOwner(client, principal, clientId);
     const rows = (results[2]?.results as PullQueryRow[] | undefined) ?? [];
-    const hasMore = rows.length > pageLimit;
-    const page = hasMore ? rows.slice(0, pageLimit) : rows;
+    const { rows: page, hasMore } = cutPage(rows, pageLimit, this.maxPullBytes);
     const last = page.at(-1);
     // One scan per call: a page of hidden rows comes back empty and partial, and the replica
     // pulls on from its version.
@@ -551,6 +556,7 @@ export class D1Authority implements SyncTransport {
       authorityId: String(meta.authority_id),
       compactedThrough: Number(meta.compacted_through),
       viewId: view.id,
+      clock: { nowMs: physicalNowMs, maxDriftMs: this.maxDriftMs },
     };
   }
 

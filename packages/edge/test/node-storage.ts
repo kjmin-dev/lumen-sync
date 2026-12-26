@@ -16,6 +16,10 @@ export function createNodeSqlStorage(): { storage: SyncSqlStorage; db: DatabaseS
       stmt.run(...params);
       return [];
     },
+    iterate<T extends SqlRow>(query: string, ...bindings: unknown[]): Iterable<T> {
+      const params = bindings as SQLInputValue[];
+      return db.prepare(query).iterate(...params) as unknown as Iterable<T>;
+    },
     transactionSync<T>(fn: () => T): T {
       if (inTx) return fn();
       inTx = true;

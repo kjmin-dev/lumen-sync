@@ -1,6 +1,7 @@
 import type { DurableObjectStorage } from '@cloudflare/workers-types';
 import {
   type AuthoritativeDelta,
+  type AuthorityClock,
   compareHlc,
   type HlcTimestamp,
   type MutationRejection,
@@ -9,7 +10,7 @@ import {
   type PushReceipt,
   type Shape,
 } from '@lumen-sync/core';
-import { DEFAULT_PUSH_LIMITS, type PushLimits } from './config.js';
+import { DEFAULT_EDGE_CONFIG, DEFAULT_PUSH_LIMITS, type PushLimits } from './config.js';
 import { EdgeAuthorityError } from './errors.js';
 import {
   absentRowState,
@@ -25,6 +26,7 @@ import {
   rowHlc,
   type RowState,
   serializeRowClocks,
+  utf8ByteLength,
   validatePush,
   visibleFields,
 } from './lww.js';
@@ -95,6 +97,8 @@ export type SqlRow = Record<string, SqlValue>;
  */
 export interface SyncSqlStorage {
   exec<T extends SqlRow>(query: string, ...bindings: unknown[]): T[];
+  /** Like `exec` for a SELECT, reading rows only as they are taken. */
+  iterate<T extends SqlRow>(query: string, ...bindings: unknown[]): Iterable<T>;
   transactionSync<T>(fn: () => T): T;
 }
 
@@ -103,6 +107,9 @@ export function fromDurableObjectStorage(storage: DurableObjectStorage): SyncSql
   return {
     exec<T extends SqlRow>(query: string, ...bindings: unknown[]): T[] {
       return storage.sql.exec<T>(query, ...bindings).toArray();
+    },
+    iterate<T extends SqlRow>(query: string, ...bindings: unknown[]): Iterable<T> {
+      return storage.sql.exec<T>(query, ...bindings);
     },
     transactionSync<T>(fn: () => T): T {
       return storage.transactionSync(fn);
@@ -114,6 +121,7 @@ export interface SqliteAuthorityOptions {
   readonly nodeId?: number;
   readonly maxDriftMs?: number;
   readonly limits?: PushLimits;
+  readonly maxPullBytes?: number;
   /** Mutator hooks and read authorization; without one every caller may write and read all. */
   readonly policy?: SyncPolicy | null;
 }
@@ -224,6 +232,32 @@ export function clientBindings(
   return [clientId, client.watermark, client.subject, serializeRejections(client.rejections)];
 }
 
+/** Rough size of a record on the wire besides its names and data. */
+const ROW_OVERHEAD_BYTES = 128;
+
+/**
+ * The first `maxRows` of `rows`, cut short once they hold `maxBytes`. Always at least one row, so
+ * every page makes progress.
+ */
+export function cutPage(
+  rows: Iterable<PullQueryRow>,
+  maxRows: number,
+  maxBytes: number,
+): { readonly rows: PullQueryRow[]; readonly hasMore: boolean } {
+  const page: PullQueryRow[] = [];
+  let bytes = 0;
+  for (const row of rows) {
+    const { table_name: table, row_id: rowId, data_json: data } = row;
+    bytes +=
+      utf8ByteLength(table) + utf8ByteLength(rowId) + utf8ByteLength(data) + ROW_OVERHEAD_BYTES;
+    if (page.length > 0 && (page.length >= maxRows || bytes > maxBytes)) {
+      return { rows: page, hasMore: true };
+    }
+    page.push(row);
+  }
+  return { rows: page, hasMore: false };
+}
+
 /** Stored rows as `view` presents them to a replica that has everything up to `sinceVersion`. */
 export function visibleRecords(
   view: View,
@@ -309,6 +343,7 @@ export class SqliteAuthority {
   private readonly storage: SyncSqlStorage;
   private readonly maxDriftMs: number;
   private readonly limits: PushLimits;
+  private readonly maxPullBytes: number;
   private readonly policy: SyncPolicy | null;
   private clock: HlcTimestamp;
   private cachedAuthorityId: string;
@@ -318,6 +353,7 @@ export class SqliteAuthority {
     const nodeId = options.nodeId ?? 1;
     this.maxDriftMs = options.maxDriftMs ?? 60_000;
     this.limits = options.limits ?? DEFAULT_PUSH_LIMITS;
+    this.maxPullBytes = options.maxPullBytes ?? DEFAULT_EDGE_CONFIG.maxPullBytes;
     this.policy = options.policy ?? null;
     this.clock = { wallMs: 0, logical: 0, nodeId };
     this.cachedAuthorityId = this.initSchema();
@@ -474,7 +510,7 @@ export class SqliteAuthority {
   }
 
   /**
-   * Reads one consistent page of at most `limit` rows changed after `sinceVersion`. Only rows
+   * Reads one consistent page of at most `limit` rows and about `maxPullBytes` changed after `sinceVersion`. Only rows
    * `principal` may read and `shape` selects are included; a row that stopped being one of them
    * is included as deleted, without data. A page can be partial and hold no records when
    * everything it scanned was hidden.
@@ -485,7 +521,8 @@ export class SqliteAuthority {
     limit: number,
     shape: Shape | null = null,
     principal: Principal = ANONYMOUS,
-  ): PullBundle {
+    physicalNowMs = Date.now(),
+  ): PullBundle & { readonly clock: AuthorityClock } {
     validateShape(shape, this.limits);
     const view = new View(this.policy, principal, shape);
     return this.storage.transactionSync(() => {
@@ -507,12 +544,12 @@ export class SqliteAuthority {
       let hasMore = true;
       const records: AuthoritativeDelta[] = [];
       for (let scan = 0; scan < MAX_HIDDEN_SCANS && hasMore && records.length === 0; scan += 1) {
-        const rows = this.storage.exec<PullQueryRow>(PULL_ROWS, serverVersion, pageLimit + 1);
-        hasMore = rows.length > pageLimit;
-        const page = hasMore ? rows.slice(0, pageLimit) : rows;
-        const last = page.at(-1);
+        const stored = this.storage.iterate<PullQueryRow>(PULL_ROWS, serverVersion, pageLimit + 1);
+        const page = cutPage(stored, pageLimit, this.maxPullBytes);
+        ({ hasMore } = page);
+        const last = page.rows.at(-1);
         serverVersion = hasMore && last ? Number(last.server_version) : current;
-        records.push(...visibleRecords(view, page, sinceVersion));
+        records.push(...visibleRecords(view, page.rows, sinceVersion));
       }
 
       return {
@@ -523,6 +560,7 @@ export class SqliteAuthority {
         authorityId: String(meta.authority_id),
         compactedThrough,
         viewId: view.id,
+        clock: { nowMs: physicalNowMs, maxDriftMs: this.maxDriftMs },
       };
     });
   }

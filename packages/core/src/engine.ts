@@ -1,4 +1,4 @@
-import { HlcClock, type HlcTimestamp } from './hlc.js';
+import { type AuthorityClock, HlcClock, type HlcTimestamp } from './hlc.js';
 import {
   checkedPatch,
   checkIdentifier,
@@ -54,6 +54,13 @@ export interface PullBundle {
   readonly compactedThrough?: number;
   /** Identifies the set of rows the page was filtered to; a change starts a resync. */
   readonly viewId?: string;
+  /** The authority's time, which a replica with a fast clock follows. */
+  readonly clock?: AuthorityClock;
+  /**
+   * The cursor the page was requested from. Transports set it, so that a late answer to an older
+   * request is not taken for the next page.
+   */
+  readonly sinceVersion?: number;
 }
 
 /**
@@ -70,11 +77,15 @@ export interface PullBundle {
 export type ResyncReason = 'compacted' | 'authority' | 'view';
 
 /**
- * Result of `rebase`. On `resync` the bundle was discarded and the base must be rebuilt: pull
- * again from `pullCursor()` (0) on a fresh request or session, because pages already in flight
- * answer the old cursor.
+ * Result of `rebase`. Unless it is `applied`, the bundle was discarded: pull again from
+ * `pullCursor()` on a fresh request or session, because pages already in flight answer the old
+ * cursor.
+ *
+ * - `resync`: the base must be rebuilt, so the cursor is 0.
+ * - `stale`: the bundle starts after the replica's cursor. It answers a request made before a
+ *   resync began, and rows in between would be missing.
  */
-export type RebaseOutcome = 'applied' | 'resync';
+export type RebaseOutcome = 'applied' | 'resync' | 'stale';
 
 export interface SyncStatus {
   readonly clientId: string;
@@ -243,6 +254,7 @@ export class SyncEngine {
   readonly clientId: string;
   private readonly limits: MutationLimits;
   private clock: HlcClock;
+  private skewMs = 0;
   /** Authoritative state. Written only by `rebase`. */
   private baseTables: TableMap = new Map();
   /** `baseTables` with `pending` replayed in `mutationId` order. */
@@ -382,6 +394,14 @@ export class SyncEngine {
     return this.epoch;
   }
 
+  /**
+   * How far this device's clock runs ahead of the authority's, in milliseconds. 0 while the
+   * difference is small enough for the authority to accept its writes.
+   */
+  get clockSkewMs(): number {
+    return this.skewMs;
+  }
+
   /** Version the next pull must start from: 0 while resynchronizing. */
   pullCursor(): number {
     return this.resync?.cursor ?? this.serverVersion;
@@ -477,7 +497,10 @@ export class SyncEngine {
     if (mutationBytes(draft, maxMutationBytes) > maxMutationBytes) {
       throw new RangeError(`the mutation is longer than ${maxMutationBytes} bytes as JSON`);
     }
-    const entry: PendingMutation = Object.freeze({ ...draft, hlc: this.clock.tick(nowMs) });
+    const entry: PendingMutation = Object.freeze({
+      ...draft,
+      hlc: this.clock.tick(nowMs - this.skewMs),
+    });
     this.nextMutationId += 1;
     this.pending.push(entry);
     applyRowPatch(this.projectedTables, table, rowId, entry.patch);
@@ -514,10 +537,16 @@ export class SyncEngine {
    * order never move the base backwards, and a partial page (`hasMore`) retires nothing.
    *
    * Returns `resync` instead, applying nothing, when the page comes from another authority or
-   * the replica is behind the authority's compaction horizon (see `ResyncReason`). Throws on a
+   * the replica is behind the authority's compaction horizon (see `ResyncReason`), and `stale`
+   * when it does not continue from the replica's cursor. Throws on a
    * malformed page, which leaves the replica unchanged: pull again from `pullCursor()`.
    */
-  rebase(bundle: PullBundle, receivedAtMs = Date.now()): RebaseOutcome {
+  rebase(bundle: PullBundle, nowMs = Date.now()): RebaseOutcome {
+    if (bundle.clock) this.correctClock(bundle.clock, nowMs);
+    if (bundle.sinceVersion !== undefined && bundle.sinceVersion > this.pullCursor()) {
+      return 'stale';
+    }
+    const receivedAtMs = nowMs - this.skewMs;
     if (this.resync) return this.rebaseResync(bundle, receivedAtMs);
     const fresh = freshRecords(bundle, this.serverVersion);
     const horizon = bundle.compactedThrough ?? 0;
@@ -654,6 +683,26 @@ export class SyncEngine {
     this.recordReplace();
     this.emit();
     return 'applied';
+  }
+
+  /**
+   * Follows the authority's time when this device's clock runs too far ahead, and restamps queued
+   * mutations that the authority would refuse for it.
+   *
+   * They, and the clock, move back to the newest time the authority accepts. Everything it ever
+   * accepted from this replica is older than that, so the order of writes never changes.
+   */
+  private correctClock(authority: AuthorityClock, nowMs: number): void {
+    // Network delay looks like a fast clock, so what the authority tolerates is left alone.
+    const ahead = nowMs - authority.nowMs;
+    this.skewMs = ahead > authority.maxDriftMs / 2 ? ahead : 0;
+    const ceiling = authority.nowMs + authority.maxDriftMs;
+    if (this.clock.snapshot().wallMs <= ceiling) return;
+    this.clock.rewind(ceiling);
+    this.pending = this.pending.map((m) =>
+      m.hlc.wallMs < ceiling ? m : Object.freeze({ ...m, hlc: this.clock.tick(0) }),
+    );
+    this.recordReplace();
   }
 
   /**

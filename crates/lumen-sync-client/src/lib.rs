@@ -16,8 +16,8 @@ pub use engine::{
     Fields, MAX_MUTATION_BYTES, RebaseOutcome, ResyncReason, Row, Rows, SyncEngine, SyncStatus,
 };
 pub use lumen_sync_core::{
-    Condition, Hlc, MutationEnvelope, Op, PresenceState, PullPage, PushLimits, Rejection, Shape,
-    SyncError, SyncFrame, TableShape,
+    AuthorityClock, Condition, Hlc, MutationEnvelope, Op, PresenceState, PullPage, PushLimits,
+    Rejection, Shape, SyncError, SyncFrame, TableShape,
 };
 pub use session::{
     Action, ConnectionSnapshot, ConnectionState, Event, Peer, Presence, Session, SessionError,

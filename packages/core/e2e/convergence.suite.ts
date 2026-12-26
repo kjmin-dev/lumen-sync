@@ -25,6 +25,13 @@ function rng(seed: number): (n: number) => number {
   };
 }
 
+const FAST_BY_MS = 3 * 86_400_000;
+
+/** A device clock that is days ahead. */
+function fast(): number {
+  return Date.now() + FAST_BY_MS;
+}
+
 /** Lets the wall clock advance so the next HLC tick is strictly later in physical time. */
 function tick(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 5));
@@ -209,6 +216,24 @@ export function registerConvergenceSuite(hostName: string, getAuthorityUrl: () =
       expect(a.queryTable(notes)).toEqual([
         { id: 'n1', body: 'before \ufffd' },
         { id: 'n3', body: 'behind' },
+      ]);
+    });
+
+    it('syncs a device whose clock is days ahead', async () => {
+      const a = replica('fast');
+      const b = replica('peer');
+      const notes = table('fast');
+      a.mutate(notes, 'n1', { v: 1 }, fast());
+      a.mutate(notes, 'n1', { v: 2 }, fast());
+      await syncOnce(a, transport(), fast);
+      expect(a.getStatus().pendingCount).toBe(0);
+      expect(Math.abs(a.clockSkewMs - FAST_BY_MS)).toBeLessThan(10_000);
+      a.mutate(notes, 'n2', { v: 3 }, fast());
+      await syncOnce(a, transport(), fast);
+      await syncOnce(b, transport());
+      expect(b.queryTable(notes)).toEqual([
+        { id: 'n1', v: 2 },
+        { id: 'n2', v: 3 },
       ]);
     });
 

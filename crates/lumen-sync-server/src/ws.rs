@@ -1,9 +1,10 @@
 //! `GET /v1/ws`: one multiplexed WebSocket session per replica (`docs/design.md` §4).
 //!
-//! The replica subscribes with a `pullRequest`; from then on the session streams `pullDelta`
-//! pages whenever a commit (from any transport) raises `server_version`, answers `push` with
-//! `pushAck` followed by the deltas it produced, fans `presence` frames out to the other sessions
-//! in the same room, and answers `ping` with `pong`. Rejections arrive as `error` frames.
+//! The replica subscribes with a `pullRequest` and repeats it after every partial page. Once it has
+//! caught up, the session streams `pullDelta` pages whenever a commit (from any transport) raises
+//! `server_version`, answers `push` with `pushAck` followed by the deltas it produced, fans
+//! `presence` frames out to the other sessions in the same room, and answers `ping` with `pong`.
+//! Rejections arrive as `error` frames.
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -155,7 +156,8 @@ struct Session {
     principal: Arc<Principal>,
     /// The replica this session speaks for, fixed by its first frame that names one.
     client_id: Option<String>,
-    /// Version delivered to the replica; `Some` once it subscribed with `pullRequest`.
+    /// Version delivered to the replica. `None` until it subscribes with a `pullRequest`, and
+    /// again after a partial page until it requests the next one.
     cursor: Option<u64>,
     /// The rows the replica subscribed to.
     shape: Option<Arc<Shape>>,
@@ -352,54 +354,50 @@ impl Session {
         }
     }
 
-    /// Sends every page past the session cursor. With `force`, at least one page is sent even
-    /// when nothing changed, because the replica is waiting for the answer to its `pullRequest`.
+    /// Sends the page past the session cursor. With `force`, it is sent even when nothing changed,
+    /// because the replica is waiting for the answer to its `pullRequest`.
+    ///
+    /// After a partial page the session waits for the replica to request the next one. That paces
+    /// a long catch-up by what the replica can take, and lets the session read its other frames in
+    /// between.
     async fn stream_deltas(&mut self, sink: &mut Sink, force: bool) -> Flow {
-        let (Some(client_id), Some(mut since)) = (self.client_id.clone(), self.cursor) else {
+        let (Some(client_id), Some(since)) = (self.client_id.clone(), self.cursor) else {
             return Flow::Continue;
         };
-        let mut first = true;
-        loop {
-            let page = self
-                .app
-                .authority
-                .pull(
-                    Arc::clone(&self.principal),
-                    client_id.clone(),
-                    since,
-                    self.shape.clone(),
-                )
-                .await;
-            let page = match page {
-                Ok(page) => page,
-                Err(err) => {
-                    // Stop streaming to a replica the authority cannot serve (for example
-                    // `version_ahead` after an authority reset) until it subscribes again.
-                    self.cursor = None;
-                    return self.reject(sink, err).await;
-                }
-            };
-            let news = !page.records.is_empty()
-                || page.has_more
-                || self.delivered_mark != Some(page.last_mutation_id);
-            if !(news || (force && first)) {
-                // Nothing visible changed. The next commit need not scan these rows again; the
-                // replica catches up on the version with its next page.
-                self.cursor = Some(page.server_version);
-                return Flow::Continue;
+        let page = self
+            .app
+            .authority
+            .pull(
+                Arc::clone(&self.principal),
+                client_id,
+                since,
+                self.shape.clone(),
+            )
+            .await;
+        let page = match page {
+            Ok(page) => page,
+            Err(err) => {
+                // Stop streaming to a replica the authority cannot serve (for example
+                // `version_ahead` after an authority reset) until it subscribes again.
+                self.cursor = None;
+                return self.reject(sink, err).await;
             }
-            let (next, has_more, mark) =
-                (page.server_version, page.has_more, page.last_mutation_id);
-            if self.send(sink, page.into()).await.is_err() {
-                return Flow::End;
-            }
-            self.cursor = Some(next);
-            if !has_more {
-                self.delivered_mark = Some(mark);
-                return Flow::Continue;
-            }
-            since = next;
-            first = false;
+        };
+        let news = !page.records.is_empty()
+            || page.has_more
+            || self.delivered_mark != Some(page.last_mutation_id);
+        // When nothing visible changed, the next commit need not scan these rows again; the
+        // replica catches up on the version with its next page.
+        self.cursor = (!page.has_more).then_some(page.server_version);
+        if !news && !force {
+            return Flow::Continue;
+        }
+        if !page.has_more {
+            self.delivered_mark = Some(page.last_mutation_id);
+        }
+        match self.send(sink, page.into()).await {
+            Ok(()) => Flow::Continue,
+            Err(()) => Flow::End,
         }
     }
 

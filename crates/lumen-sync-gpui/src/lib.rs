@@ -43,9 +43,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{AppContext as _, Context, Entity, EventEmitter, Task, WeakEntity};
 pub use lumen_sync_client::{
-    Condition, ConnectionSnapshot, ConnectionState, Endpoint, Fields, MutationEnvelope, Op, Peer,
-    Presence, PullPage, RebaseOutcome, Rejection, ResyncReason, Row, Rows, SessionOptions, Shape,
-    SyncEngine, SyncError, SyncStatus, TableShape,
+    AuthorityClock, Condition, ConnectionSnapshot, ConnectionState, Endpoint, Fields,
+    MutationEnvelope, Op, Peer, Presence, PullPage, RebaseOutcome, Rejection, ResyncReason, Row,
+    Rows, SessionOptions, Shape, SyncEngine, SyncError, SyncStatus, TableShape,
 };
 use lumen_sync_client::{Connector, Event, Session};
 

@@ -273,15 +273,27 @@ async fn websocket_pages_catch_up_and_retires_only_on_the_last_page() {
 
     let mut ws = ws_connect(server.addr, &[]).await;
     send(&mut ws, &subscribe("w", 0)).await;
-    let pages = [
-        recv(&mut ws).await,
-        recv(&mut ws).await,
-        recv(&mut ws).await,
-    ]
-    .map(|f| delta_rows(&f));
-    assert_eq!(pages[0], (2, 5, vec!["w-r1".into(), "w-r2".into()], true));
-    assert_eq!(pages[1], (4, 5, vec!["w-r3".into(), "w-r4".into()], true));
-    assert_eq!(pages[2], (5, 5, vec!["w-r5".into()], false));
+    let first = delta_rows(&recv(&mut ws).await);
+    assert_eq!(first, (2, 5, vec!["w-r1".into(), "w-r2".into()], true));
+
+    // A partial page waits for the replica, whatever is committed meanwhile. Other frames are
+    // answered in between.
+    post_frame(server.addr, &push("other", 1..=1), "").await;
+    send(&mut ws, &SyncFrame::Ping { sent_at_ms: 3 }).await;
+    assert_eq!(recv(&mut ws).await, SyncFrame::Pong { sent_at_ms: 3 });
+    assert_silent(&mut ws, Duration::from_millis(100)).await;
+
+    send(&mut ws, &subscribe("w", 2)).await;
+    let second = delta_rows(&recv(&mut ws).await);
+    assert_eq!(second, (4, 5, vec!["w-r3".into(), "w-r4".into()], true));
+    send(&mut ws, &subscribe("w", 4)).await;
+    let last = delta_rows(&recv(&mut ws).await);
+    assert_eq!(last, (6, 5, vec!["w-r5".into(), "other-r1".into()], false));
+
+    // Caught up: commits stream in without being asked for.
+    post_frame(server.addr, &push("other", 2..=2), "").await;
+    let live = delta_rows(&recv(&mut ws).await);
+    assert_eq!(live, (7, 5, vec!["other-r2".into()], false));
 
     // A retry changes nothing and sends nothing beyond its ack.
     send(&mut ws, &push("w", 1..=5)).await;

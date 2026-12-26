@@ -7,6 +7,15 @@ export interface HlcTimestamp {
 /** Upper bound of the 16-bit logical counter, matching the Rust `Hlc::logical: u16`. */
 export const MAX_HLC_LOGICAL = 0xffff;
 
+/**
+ * The authority's physical clock when it answered, and how far ahead of it a mutation may be. See
+ * `SyncEngine.clockSkewMs`.
+ */
+export interface AuthorityClock {
+  readonly nowMs: number;
+  readonly maxDriftMs: number;
+}
+
 /** Total order over `(wallMs, logical, nodeId)`, identical to the authority's `Ord for Hlc`. */
 export function compareHlc(a: HlcTimestamp, b: HlcTimestamp): number {
   if (a.wallMs !== b.wallMs) return a.wallMs - b.wallMs;
@@ -69,6 +78,11 @@ export class HlcClock {
 
   snapshot(): HlcTimestamp {
     return this.current;
+  }
+
+  /** Moves back to `wallMs`. Only for clocks whose timestamps no authority accepted. */
+  rewind(wallMs: number): void {
+    this.current = { wallMs, logical: 0, nodeId: this.current.nodeId };
   }
 
   private merge(remote: HlcTimestamp, physicalNowMs: number): HlcTimestamp {

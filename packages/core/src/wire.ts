@@ -1,5 +1,5 @@
 import type { AuthoritativeDelta, FieldValue, PendingMutation, RowFields } from './engine.js';
-import type { HlcTimestamp } from './hlc.js';
+import type { AuthorityClock, HlcTimestamp } from './hlc.js';
 import type { Shape, ShapeCondition, ShapeOp, TableShape } from './shape.js';
 
 /**
@@ -60,7 +60,10 @@ export type SyncFrame =
       readonly serverVersion: number;
       readonly lastMutationId: number;
       readonly records: readonly AuthoritativeDelta[];
-      /** More pages follow; keep pulling from `serverVersion` (see `docs/design.md` §6). */
+      /**
+       * More pages follow, each for a `pullRequest` from `serverVersion`, on WebSockets too (see
+       * `docs/design.md` §6).
+       */
       readonly hasMore: boolean;
       /** Identity of the authority database; a change means the replica must resynchronize. */
       readonly authorityId: string;
@@ -71,6 +74,7 @@ export type SyncFrame =
        * the replica must rebuild its base (`docs/design.md` §8).
        */
       readonly viewId: string;
+      readonly clock: AuthorityClock;
     }
   | { readonly kind: 'presence'; readonly state: PresenceState }
   | { readonly kind: 'ping'; readonly sentAtMs: number }
@@ -327,7 +331,8 @@ function parseFrame(value: unknown): SyncFrame {
         shape: shape === null || shape === undefined ? null : parseShape(shape, 'frame.shape'),
       };
     }
-    case 'pullDelta':
+    case 'pullDelta': {
+      const clock = expectObject(obj['clock'], 'frame.clock');
       return {
         kind,
         serverVersion: uint(obj, 'serverVersion', 'frame'),
@@ -337,7 +342,12 @@ function parseFrame(value: unknown): SyncFrame {
         authorityId: str(obj, 'authorityId', 'frame'),
         compactedThrough: uint(obj, 'compactedThrough', 'frame'),
         viewId: str(obj, 'viewId', 'frame'),
+        clock: {
+          nowMs: uint(clock, 'nowMs', 'frame.clock'),
+          maxDriftMs: uint(clock, 'maxDriftMs', 'frame.clock'),
+        },
       };
+    }
     case 'presence': {
       const state = expectObject(obj['state'], 'frame.state');
       const selection = state['selectionId'];

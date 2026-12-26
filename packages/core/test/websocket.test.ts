@@ -118,6 +118,7 @@ function page(
     authorityId,
     compactedThrough,
     viewId: '',
+    clock: { nowMs: 1_000, maxDriftMs: 60_000 },
     records: rows.map((rowId, i) => ({
       serverVersion: serverVersion - rows.length + i + 1,
       table: 't',
@@ -196,9 +197,12 @@ describe('WebSocketSyncClient', () => {
     });
     expect(ids(resumed[1])).toEqual([3]);
 
-    // A partial page never retires, even if it reports the watermark.
+    // A partial page never retires, even if it reports the watermark. The next one is requested.
     second.deliver(page(3, 3, true, ['c']));
     expect(engine.getStatus().pendingCount).toBe(1);
+    expect(second.take()).toEqual([
+      { kind: 'pullRequest', clientId: 'c1', sinceVersion: 3, shape: null },
+    ]);
     second.deliver(page(3, 3, false));
     expect(engine.getStatus().pendingCount).toBe(0);
     expect(client.getSnapshot()).toMatchObject({ connection: 'open', attempt: 0, sessions: 2 });
@@ -477,6 +481,26 @@ describe('WebSocketSyncClient', () => {
       .filter((f) => f.kind === 'push')
       .map(ids);
     expect(pushes).toEqual([[1, 2, 3], [4, 5, 6], [7]]);
+    client.stop();
+  });
+
+  it('subscribes again when another transport restarted the pull', () => {
+    const engine = new SyncEngine('c1', 7);
+    const client = harness(engine);
+    client.start();
+    const first = last();
+    first.open();
+    first.deliver(page(4, 0, false, ['a', 'b']));
+    engine.beginResync('compacted');
+    // Continues from 4, but the rebuild has nothing yet.
+    first.deliver(page(5, 0, false, ['c']));
+    expect(first.closedWith?.reason).toBe('stale page');
+    expect(engine.getStatus()).toMatchObject({ resyncing: 'compacted', serverVersion: 4 });
+    last().open();
+    expect(last().take()[0]).toMatchObject({ kind: 'pullRequest', sinceVersion: 0 });
+    last().deliver(page(5, 0, false, ['a', 'b', 'c']));
+    expect(engine.queryTable('t')).toHaveLength(3);
+    expect(client.getSnapshot()).toMatchObject({ connection: 'open', attempt: 0 });
     client.stop();
   });
 

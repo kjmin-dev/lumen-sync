@@ -1,4 +1,11 @@
-export { compareHlc, hlcAfter, HlcClock, type HlcTimestamp, MAX_HLC_LOGICAL } from './hlc.js';
+export {
+  type AuthorityClock,
+  compareHlc,
+  hlcAfter,
+  HlcClock,
+  type HlcTimestamp,
+  MAX_HLC_LOGICAL,
+} from './hlc.js';
 export {
   type AuthoritativeDelta,
   type ChangeSink,
