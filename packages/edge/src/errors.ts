@@ -59,9 +59,28 @@ export function jsonResponse(status: number, body: unknown): Response {
   });
 }
 
-export function binaryResponse(bytes: Uint8Array<ArrayBuffer>): Response {
-  return new Response(bytes, {
-    status: 200,
-    headers: { 'content-type': 'application/octet-stream' },
+/** Replies below this are sent as they are: they fit one packet either way. */
+const MIN_COMPRESSED_BYTES = 1_024;
+
+function acceptsGzip(headers: Headers): boolean {
+  return (headers.get('accept-encoding') ?? '').split(',').some((coding) => {
+    const [name = '', ...parameters] = coding.split(';').map((part) => part.trim().toLowerCase());
+    return name === 'gzip' && !parameters.some((p) => /^q=0(\.0*)?$/.test(p));
   });
+}
+
+/**
+ * Answers `requestHeaders`' request with a frame, gzipped if it is large enough to gain from it.
+ * The runtime compresses a body that is labelled so. Cloudflare does not do it on its own for
+ * `application/octet-stream`.
+ */
+export function binaryResponse(bytes: Uint8Array<ArrayBuffer>, requestHeaders: Headers): Response {
+  const headers = new Headers({
+    'content-type': 'application/octet-stream',
+    vary: 'Accept-Encoding',
+  });
+  if (bytes.byteLength >= MIN_COMPRESSED_BYTES && acceptsGzip(requestHeaders)) {
+    headers.set('content-encoding', 'gzip');
+  }
+  return new Response(bytes, { status: 200, headers });
 }

@@ -247,7 +247,62 @@ describe.each(hosts)('policies and shapes on %s', (_name, open) => {
       code: 'invalid_shape',
     });
   });
+
+  it.each([0, 1, 2, 5, 6, 90, 91])('pages %i tables of a shape in version order', async (count) => {
+    const host = await open(null);
+    const writes = Array.from({ length: 40 }, (_, i) => ({
+      ...mutation('w', i + 1, `r${i + 1}`, { n: i }),
+      table: `t${i % 8}`,
+    }));
+    await host.push('w', writes);
+    const tables = Array.from({ length: count }, (_, i) => ({ table: `t${i}`, where: [] }));
+    const expected = writes.filter((_, i) => i % 8 < count).map((m) => `+${m.rowId}`);
+    const seen: string[] = [];
+    let since = 0;
+    for (let more = true; more;) {
+      // oxlint-disable-next-line no-await-in-loop -- each page starts where the last one ended
+      const page = await host.pull('r', since, { shape: { tables }, limit: 3 });
+      expect(page.records.length).toBeLessThanOrEqual(3);
+      seen.push(...summary(page.records));
+      since = page.serverVersion;
+      more = page.hasMore === true;
+    }
+    expect(seen).toEqual(expected);
+    expect(since).toBe(40);
+  });
+
+  it('sends only the tombstones of rows a replica may hold', async () => {
+    const host = await open(null);
+    await host.push('w', [
+      mutation('w', 1, 'old', { n: 1 }),
+      mutation('w', 2, 'kept', { n: 1 }),
+      mutation('w', 3, 'brief', { n: 1 }),
+      mutation('w', 4, 'brief', null),
+      mutation('w', 5, 'old', null),
+    ]);
+    const all: Shape = { tables: [{ table: 'tasks', where: [] }] };
+    const pull = async (since: number, options?: PullOptions) =>
+      summary((await host.pull('r', since, options)).records);
+    for (const options of [{}, { shape: all }]) {
+      // oxlint-disable-next-line no-await-in-loop -- one after the other reads better on failure
+      const pages = await Promise.all([0, 2, 3].map((since) => pull(since, options)));
+      // `brief` came and went after version 2.
+      expect(pages).toEqual([['+kept'], ['-old'], ['-brief', '-old']]);
+    }
+  });
 });
+
+/** Schema 3, with a row that may have existed before its `first_version`, deleted since. */
+const V3 = [
+  `CREATE TABLE client_watermarks (client_id TEXT PRIMARY KEY, last_mutation_id INTEGER NOT NULL,
+     subject TEXT, rejections_json TEXT)`,
+  `CREATE TABLE sync_rows (table_name TEXT NOT NULL, row_id TEXT NOT NULL,
+     server_version INTEGER NOT NULL, deleted INTEGER NOT NULL, data_json TEXT NOT NULL,
+     clocks_json TEXT NOT NULL, committed_ms INTEGER NOT NULL, first_version INTEGER NOT NULL,
+     left_json TEXT, PRIMARY KEY (table_name, row_id))`,
+  `INSERT INTO sync_rows VALUES ('tasks', 'gone', 9, 1, '{}',
+     '{"tombstone":{"wallMs":1,"logical":0,"nodeId":1}}', 1, 8, NULL)`,
+];
 
 const V2 = [
   `CREATE TABLE client_watermarks (client_id TEXT PRIMARY KEY, last_mutation_id INTEGER NOT NULL)`,
@@ -258,6 +313,91 @@ const V2 = [
   `INSERT INTO sync_rows VALUES ('tasks', 't1', 1, 0, '{"done":false}',
      '{"fields":{"done":{"wallMs":1,"logical":0,"nodeId":1}},"upserted":{"wallMs":1,"logical":0,"nodeId":1}}', 1)`,
 ];
+
+const V3_META = `CREATE TABLE sync_meta (id INTEGER PRIMARY KEY, schema_version INTEGER NOT NULL,
+  server_version INTEGER NOT NULL, authority_id TEXT NOT NULL,
+  compacted_through INTEGER NOT NULL DEFAULT 0, purge_floor_json TEXT`;
+
+describe('schema 3 databases', () => {
+  it('keep sending the tombstones of their rows on Durable Object SQLite', () => {
+    const { storage, db: raw } = createNodeSqlStorage();
+    for (const stmt of [`${V3_META})`, ...V3]) raw.exec(stmt);
+    raw.exec(`INSERT INTO sync_meta VALUES (1, 3, 9, 'kept', 0, NULL)`);
+    const authority = new SqliteAuthority(storage);
+    expect(summary(authority.pull('r', 5, 10).records)).toEqual(['-gone']);
+    expect(authority.pull('r', 0, 10).records).toEqual([]);
+  });
+
+  it('keep sending the tombstones of their rows on D1', async () => {
+    await emptyD1();
+    const seed = [
+      `${V3_META}, commit_seq INTEGER NOT NULL DEFAULT 0)`,
+      ...V3,
+      `INSERT INTO sync_meta VALUES (1, 3, 9, 'kept', 0, NULL, 4)`,
+    ];
+    await db.batch(seed.map((stmt) => db.prepare(stmt)));
+    const pages = await Promise.all(
+      Array.from({ length: 4 }, () => new D1Authority(db).pull('r', 5)),
+    );
+    for (const page of pages) expect(summary(page.records)).toEqual(['-gone']);
+    expect((await new D1Authority(db).pull('r', 0)).records).toEqual([]);
+  });
+});
+
+/** `db`, recording the batches sent to it and failing the writes `refuse` picks. */
+function observed(refuse: () => boolean = () => false) {
+  const batches: number[] = [];
+  const proxy = new Proxy(db, {
+    get(target, name) {
+      if (name === 'prepare') return target.prepare.bind(target);
+      if (name !== 'batch') return Reflect.get(target, name);
+      return (statements: Parameters<D1Database['batch']>[0]) => {
+        batches.push(statements.length);
+        // Reads and writes alternate: every second batch of a push commits.
+        if (batches.length % 2 === 0 && refuse()) {
+          const message = 'D1_ERROR: NOT NULL constraint failed: sync_meta.commit_seq';
+          return Promise.reject(new Error(message));
+        }
+        return target.batch(statements);
+      };
+    },
+  });
+  return { batches, proxy };
+}
+
+function pushTo(d1: D1Database, id: number) {
+  const mutations = [mutation('a', id, 'r', { n: id })];
+  return new D1Authority(d1).push('a', mutations, null, NOW + 1_000);
+}
+
+describe('D1 round trips', () => {
+  it('spends one on a pull and two on a push once the schema exists', async () => {
+    await emptyD1();
+    await pushTo(db, 1);
+    const { batches, proxy } = observed();
+    // An instance per request, as in a Worker.
+    await new D1Authority(proxy).pull('a', 1);
+    expect(batches.splice(0)).toEqual([3]);
+    await pushTo(proxy, 2);
+    expect(batches).toHaveLength(2);
+  });
+
+  it('answers 503 when a push keeps losing to other commits, and changes nothing', async () => {
+    await emptyD1();
+    await new D1Authority(db).currentVersion();
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    let losses = 3;
+    const lucky = observed(() => (losses -= 1) >= 0);
+    expect(await pushTo(lucky.proxy, 1)).toMatchObject({ appliedCount: 1, lastMutationId: 1 });
+    expect(lucky.batches).toHaveLength(8);
+    await expect(pushTo(observed(() => true).proxy, 2)).rejects.toMatchObject({
+      status: 503,
+      code: 'contention',
+    });
+    vi.restoreAllMocks();
+    expect((await new D1Authority(db).pull('a', 0)).lastMutationId).toBe(1);
+  });
+});
 
 describe('schema 2 databases', () => {
   it('migrate in place on Durable Object SQLite', () => {

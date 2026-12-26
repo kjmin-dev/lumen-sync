@@ -15,8 +15,8 @@ import {
   clientBindings,
   type CompactionResult,
   cutPage,
-  MIGRATE_2_TO_3,
-  PULL_ROWS,
+  migrationFrom,
+  pullQuery,
   type PullQueryRow,
   SCHEMA_VERSION,
   SELECT_CLIENT,
@@ -57,6 +57,12 @@ const READ_KEYS_PER_STMT = 45;
 const WRITE_ROWS_PER_STMT = 10;
 /** Bounded retries when concurrent Worker isolates race on `sync_meta.commit_seq`. */
 const MAX_CAS_ATTEMPTS = 16;
+/** Ceiling of the random wait before such a retry; it starts at 10 ms and doubles. */
+const MAX_CAS_WAIT_MS = 250;
+
+const SELECT_META = `SELECT schema_version, server_version, authority_id, compacted_through,
+    purge_floor_json, commit_seq
+  FROM sync_meta WHERE id = 1`;
 
 export interface D1AuthorityOptions {
   readonly nodeId?: number;
@@ -111,6 +117,46 @@ function isCasConflict(error: unknown): boolean {
   return msg.includes('NOT NULL constraint failed') && msg.includes('commit_seq');
 }
 
+/** The database is empty, or on another schema than this code. */
+class SchemaMismatch extends Error {
+  override readonly name = 'SchemaMismatch';
+}
+
+function isSchemaMissing(error: unknown): boolean {
+  if (error instanceof SchemaMismatch) return true;
+  return error instanceof Error && /no such (table|column)/.test(error.message);
+}
+
+function currentMeta(rows: unknown[] | undefined): D1MetaRow {
+  const meta = (rows as D1MetaRow[] | undefined)?.[0];
+  if (!meta || Number(meta.schema_version) !== SCHEMA_VERSION) {
+    throw new SchemaMismatch('sync_meta is missing or on another schema version');
+  }
+  return meta;
+}
+
+/** Runs `attempt` until it wins the compare-and-swap on `commit_seq`. */
+async function retryCas<T>(attempt: () => Promise<T>, tries = 1): Promise<T> {
+  try {
+    return await attempt();
+  } catch (error: unknown) {
+    if (!isCasConflict(error)) throw error;
+    if (tries >= MAX_CAS_ATTEMPTS) {
+      throw new EdgeAuthorityError(
+        503,
+        'contention',
+        `another commit came first ${MAX_CAS_ATTEMPTS} times in a row; try again`,
+      );
+    }
+  }
+  // Losers that retried at once would meet again, and all but one lose again.
+  const ceiling = Math.min(10 * 2 ** (tries - 1), MAX_CAS_WAIT_MS);
+  await new Promise((resolve) => {
+    setTimeout(resolve, Math.random() * ceiling);
+  });
+  return retryCas(attempt, tries + 1);
+}
+
 function groupByChunk<T>(items: readonly T[], size: number): T[][] {
   const out: T[][] = [];
   for (let i = 0; i < items.length; i += size) {
@@ -131,6 +177,9 @@ function groupByChunk<T>(items: readonly T[], size: number): T[][] {
  * 3. A single atomic `db.batch()` write guarded by a NOT NULL compare-and-swap on
  *    `sync_meta.commit_seq` (`CASE WHEN commit_seq = ? THEN ? ELSE NULL END`). Any concurrent
  *    commit triggers a constraint rollback of the entire batch and a clean retry.
+ *
+ * Workers usually create an instance per request, so nothing is prepared up front: a request
+ * assumes the current schema, and creates or migrates it only when the database says otherwise.
  */
 export class D1Authority implements SyncTransport {
   private readonly db: D1Database;
@@ -140,7 +189,6 @@ export class D1Authority implements SyncTransport {
   private readonly limits: PushLimits;
   private readonly policy: SyncPolicy | null;
   private clock: HlcTimestamp;
-  private schemaReady = false;
 
   constructor(db: D1Database, options: D1AuthorityOptions = {}) {
     this.db = db;
@@ -154,7 +202,6 @@ export class D1Authority implements SyncTransport {
   }
 
   async ensureSchema(): Promise<void> {
-    if (this.schemaReady) return;
     const initialAuthorityId = generateAuthorityId();
     await this.db.batch([
       this.db.prepare(
@@ -165,7 +212,8 @@ export class D1Authority implements SyncTransport {
           authority_id TEXT NOT NULL,
           compacted_through INTEGER NOT NULL DEFAULT 0,
           purge_floor_json TEXT,
-          commit_seq INTEGER NOT NULL DEFAULT 0
+          commit_seq INTEGER NOT NULL DEFAULT 0,
+          tracked_from INTEGER NOT NULL DEFAULT 0
         )`,
       ),
       this.db
@@ -201,12 +249,17 @@ export class D1Authority implements SyncTransport {
         'CREATE INDEX IF NOT EXISTS idx_sync_rows_version ON sync_rows(server_version)',
       ),
       this.db.prepare(
+        'CREATE INDEX IF NOT EXISTS idx_sync_rows_table ON sync_rows(table_name, server_version)',
+      ),
+      this.db.prepare(
         'CREATE INDEX IF NOT EXISTS idx_sync_rows_tombstones ON sync_rows(committed_ms) WHERE deleted = 1',
       ),
     ]);
     let meta = await this.readMeta();
-    if (Number(meta.schema_version) === 2) {
-      await this.migrateFrom2();
+    const found = Number(meta.schema_version);
+    const migration = migrationFrom(found);
+    if (migration) {
+      await this.migrate(found, migration);
       meta = await this.readMeta();
     }
     if (Number(meta.schema_version) !== SCHEMA_VERSION) {
@@ -216,22 +269,32 @@ export class D1Authority implements SyncTransport {
         `unsupported authority schema version ${meta.schema_version} (expected ${SCHEMA_VERSION})`,
       );
     }
-    this.schemaReady = true;
+  }
+
+  /** Runs `op`, and once more after creating or migrating the schema if that was missing. */
+  private async withSchema<T>(op: () => Promise<T>): Promise<T> {
+    try {
+      return await op();
+    } catch (error: unknown) {
+      if (!isSchemaMissing(error)) throw error;
+    }
+    await this.ensureSchema();
+    return op();
   }
 
   /** Several isolates may race to migrate: the guard lets one batch through, whole. */
-  private async migrateFrom2(): Promise<void> {
+  private async migrate(found: number, migration: readonly string[]): Promise<void> {
     try {
       await this.db.batch([
         this.db
           .prepare(
             `UPDATE sync_meta
-             SET commit_seq = CASE WHEN schema_version = 2 THEN commit_seq + 1 ELSE NULL END,
+             SET commit_seq = CASE WHEN schema_version = ? THEN commit_seq + 1 ELSE NULL END,
                  schema_version = ?
              WHERE id = 1`,
           )
-          .bind(SCHEMA_VERSION),
-        ...MIGRATE_2_TO_3.map((stmt) => this.db.prepare(stmt)),
+          .bind(found, SCHEMA_VERSION),
+        ...migration.map((stmt) => this.db.prepare(stmt)),
       ]);
     } catch (error: unknown) {
       if (!isCasConflict(error)) throw error;
@@ -239,49 +302,34 @@ export class D1Authority implements SyncTransport {
   }
 
   async authorityId(): Promise<string> {
-    await this.ensureSchema();
-    const meta = await this.readMeta();
-    return String(meta.authority_id);
+    return String((await this.meta()).authority_id);
   }
 
   async currentVersion(): Promise<number> {
-    await this.ensureSchema();
-    const meta = await this.readMeta();
-    return Number(meta.server_version);
+    return Number((await this.meta()).server_version);
   }
 
   async compactedThrough(): Promise<number> {
-    await this.ensureSchema();
-    const meta = await this.readMeta();
-    return Number(meta.compacted_through);
+    return Number((await this.meta()).compacted_through);
   }
 
   async rotateAuthorityId(): Promise<string> {
-    await this.ensureSchema();
     const nextId = generateAuthorityId();
-    const attempt = async (tries: number): Promise<string> => {
-      const meta = await this.readMeta();
-      const seq = Number(meta.commit_seq);
-      try {
-        await this.db.batch([
-          this.db
-            .prepare(
-              `UPDATE sync_meta
-               SET commit_seq = CASE WHEN commit_seq = ? THEN ? ELSE NULL END,
-                   authority_id = ?
-               WHERE id = 1`,
-            )
-            .bind(seq, seq + 1, nextId),
-        ]);
-        return nextId;
-      } catch (error: unknown) {
-        if (isCasConflict(error) && tries + 1 < MAX_CAS_ATTEMPTS) {
-          return attempt(tries + 1);
-        }
-        throw error;
-      }
+    const rotate = async (): Promise<string> => {
+      const seq = Number((await this.meta()).commit_seq);
+      await this.db.batch([
+        this.db
+          .prepare(
+            `UPDATE sync_meta
+             SET commit_seq = CASE WHEN commit_seq = ? THEN ? ELSE NULL END,
+                 authority_id = ?
+             WHERE id = 1`,
+          )
+          .bind(seq, seq + 1, nextId),
+      ]);
+      return nextId;
     };
-    return attempt(0);
+    return retryCas(rotate);
   }
 
   async push(
@@ -291,7 +339,6 @@ export class D1Authority implements SyncTransport {
     physicalNowMs = Date.now(),
     principal: Principal = ANONYMOUS,
   ): Promise<PushReceipt> {
-    await this.ensureSchema();
     validatePush(clientId, mutations, this.limits);
 
     const uniqueKeys = new Map<string, readonly [string, string]>();
@@ -301,13 +348,10 @@ export class D1Authority implements SyncTransport {
     }
     const keyList = [...uniqueKeys.values()];
 
-    const attempt = async (tries: number): Promise<PushReceipt> => {
+    const commit = async (): Promise<PushReceipt> => {
       // 1. Single-batch snapshot read of meta, watermark, and touched rows.
       const readStmts: D1PreparedStatement[] = [
-        this.db.prepare(
-          `SELECT schema_version, server_version, authority_id, compacted_through, purge_floor_json, commit_seq
-           FROM sync_meta WHERE id = 1`,
-        ),
+        this.db.prepare(SELECT_META),
         this.db.prepare(SELECT_CLIENT).bind(clientId),
       ];
       for (const chunk of groupByChunk(keyList, READ_KEYS_PER_STMT)) {
@@ -327,10 +371,7 @@ export class D1Authority implements SyncTransport {
       }
 
       const readResults = await this.db.batch(readStmts);
-      const meta = (readResults[0]?.results as D1MetaRow[] | undefined)?.[0];
-      if (!meta) {
-        throw new EdgeAuthorityError(500, 'storage', 'sync_meta row is missing');
-      }
+      const meta = currentMeta(readResults[0]?.results);
       const actualAuthorityId = String(meta.authority_id);
       if (authorityId !== null && authorityId !== actualAuthorityId) {
         throw new EdgeAuthorityError(
@@ -493,19 +534,12 @@ export class D1Authority implements SyncTransport {
         );
       }
 
-      try {
-        await this.db.batch(writeStmts);
-      } catch (error: unknown) {
-        if (isCasConflict(error) && tries + 1 < MAX_CAS_ATTEMPTS) {
-          return attempt(tries + 1);
-        }
-        throw error;
-      }
+      await this.db.batch(writeStmts);
       this.clock = nextClock;
       return receipt;
     };
 
-    return attempt(0);
+    return this.withSchema(() => retryCas(commit));
   }
 
   async pull(
@@ -516,23 +550,18 @@ export class D1Authority implements SyncTransport {
     limit = this.maxPullRecords,
     physicalNowMs = Date.now(),
   ): Promise<PullBundle & { readonly clock: AuthorityClock }> {
-    await this.ensureSchema();
     validateShape(shape, this.limits);
     const view = new View(this.policy, principal, shape);
     const pageLimit = Math.max(1, limit);
-    const results = await this.db.batch([
-      this.db.prepare(
-        `SELECT schema_version, server_version, authority_id, compacted_through, purge_floor_json, commit_seq
-         FROM sync_meta WHERE id = 1`,
-      ),
-      this.db.prepare(SELECT_CLIENT).bind(clientId),
-      this.db.prepare(PULL_ROWS).bind(sinceVersion, pageLimit + 1),
-    ]);
-
-    const meta = (results[0]?.results as D1MetaRow[] | undefined)?.[0];
-    if (!meta) {
-      throw new EdgeAuthorityError(500, 'storage', 'sync_meta row is missing');
-    }
+    const query = pullQuery(sinceVersion, sinceVersion, shape, pageLimit + 1);
+    const { results, meta } = await this.withSchema(async () => {
+      const read = await this.db.batch([
+        this.db.prepare(SELECT_META),
+        this.db.prepare(SELECT_CLIENT).bind(clientId),
+        this.db.prepare(query.sql).bind(...query.params),
+      ]);
+      return { results: read, meta: currentMeta(read[0]?.results) };
+    });
     const current = Number(meta.server_version);
     if (sinceVersion > current) {
       throw new EdgeAuthorityError(
@@ -561,13 +590,9 @@ export class D1Authority implements SyncTransport {
   }
 
   async compactTombstones(committedBeforeMs: number): Promise<CompactionResult> {
-    await this.ensureSchema();
-    const attempt = async (tries: number): Promise<CompactionResult> => {
+    const compact = async (): Promise<CompactionResult> => {
       const results = await this.db.batch([
-        this.db.prepare(
-          `SELECT schema_version, server_version, authority_id, compacted_through, purge_floor_json, commit_seq
-           FROM sync_meta WHERE id = 1`,
-        ),
+        this.db.prepare(SELECT_META),
         this.db
           .prepare(
             `SELECT table_name, row_id, server_version, clocks_json
@@ -576,10 +601,7 @@ export class D1Authority implements SyncTransport {
           )
           .bind(committedBeforeMs),
       ]);
-      const meta = (results[0]?.results as D1MetaRow[] | undefined)?.[0];
-      if (!meta) {
-        throw new EdgeAuthorityError(500, 'storage', 'sync_meta row is missing');
-      }
+      const meta = currentMeta(results[0]?.results);
       const seq = Number(meta.commit_seq);
       let horizon = Number(meta.compacted_through);
       let floor =
@@ -605,39 +627,34 @@ export class D1Authority implements SyncTransport {
         return { purged: 0, compactedThrough: horizon, purgeFloor: floor };
       }
 
-      try {
-        await this.db.batch([
-          this.db
-            .prepare(
-              `UPDATE sync_meta
-               SET commit_seq = CASE WHEN commit_seq = ? THEN ? ELSE NULL END,
-                   compacted_through = ?,
-                   purge_floor_json = ?
-               WHERE id = 1`,
-            )
-            .bind(seq, seq + 1, horizon, floor ? JSON.stringify(floor) : null),
-          this.db
-            .prepare('DELETE FROM sync_rows WHERE deleted = 1 AND committed_ms < ?')
-            .bind(committedBeforeMs),
-        ]);
-        return { purged, compactedThrough: horizon, purgeFloor: floor };
-      } catch (error: unknown) {
-        if (isCasConflict(error) && tries + 1 < MAX_CAS_ATTEMPTS) {
-          return attempt(tries + 1);
-        }
-        throw error;
-      }
+      await this.db.batch([
+        this.db
+          .prepare(
+            `UPDATE sync_meta
+             SET commit_seq = CASE WHEN commit_seq = ? THEN ? ELSE NULL END,
+                 compacted_through = ?,
+                 purge_floor_json = ?
+             WHERE id = 1`,
+          )
+          .bind(seq, seq + 1, horizon, floor ? JSON.stringify(floor) : null),
+        this.db
+          .prepare('DELETE FROM sync_rows WHERE deleted = 1 AND committed_ms < ?')
+          .bind(committedBeforeMs),
+      ]);
+      return { purged, compactedThrough: horizon, purgeFloor: floor };
     };
-    return attempt(0);
+    return this.withSchema(() => retryCas(compact));
+  }
+
+  private meta(): Promise<D1MetaRow> {
+    return this.withSchema(async () => {
+      const { results } = await this.db.prepare(SELECT_META).all();
+      return currentMeta(results);
+    });
   }
 
   private async readMeta(): Promise<D1MetaRow> {
-    const meta = await this.db
-      .prepare(
-        `SELECT schema_version, server_version, authority_id, compacted_through, purge_floor_json, commit_seq
-         FROM sync_meta WHERE id = 1`,
-      )
-      .first<D1MetaRow>();
+    const meta = await this.db.prepare(SELECT_META).first<D1MetaRow>();
     if (!meta) {
       throw new EdgeAuthorityError(500, 'storage', 'sync_meta row is missing');
     }

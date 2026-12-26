@@ -1,4 +1,5 @@
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
 import type { DurableObjectStorage } from '@cloudflare/workers-types';
 import {
   decodeFrame,
@@ -623,5 +624,54 @@ describe('Hibernation-safe attachment recovery', () => {
     expect(delta.records).toHaveLength(1);
     expect(delta.records[0]).toMatchObject({ rowId: 'd2', data: { title: 'after-wake' } });
     expect(delta.lastMutationId).toBe(1);
+  });
+});
+
+function pushRow(url: string, mutationId: number, patch: { v: number } | null) {
+  const hlc = { wallMs: Date.now(), logical: 0, nodeId: 1 };
+  const mutations = [{ clientId: 'a', mutationId, table: 't', rowId: 'r', hlc, patch }];
+  return postFrame(url, { kind: 'push', clientId: 'a', mutations, authorityId: null });
+}
+
+describe('EdgeSyncCoordinator compaction alarm', () => {
+  const entryPoint = fileURLToPath(new URL('../e2e/fixture/alarm-worker.ts', import.meta.url));
+  const RETENTION = 86_400_000;
+  let host: RunningEdgeHost;
+
+  beforeAll(async () => {
+    const bindings = { LUMEN_SYNC_TOMBSTONE_RETENTION_MS: String(RETENTION) };
+    host = await startEdgeMiniflare({ entryPoint, bindings });
+  });
+  afterAll(() => host?.stop());
+
+  it('waits until the oldest tombstone expires', async () => {
+    const alarm = `${host.url}/alarm`;
+    await pushRow(host.url, 1, { v: 1 });
+    expect(await (await fetch(alarm)).json()).toBeNull();
+    const before = Date.now();
+    await pushRow(host.url, 2, null);
+    const due = Number(await (await fetch(alarm)).json()) - RETENTION - 1;
+    expect(due).toBeGreaterThanOrEqual(before);
+    expect(due).toBeLessThanOrEqual(Date.now());
+  });
+
+  it('compresses large replies only', async () => {
+    const pull: SyncFrame = { kind: 'pullRequest', clientId: 'z', sinceVersion: 0, shape: null };
+    const small = await postFrame(host.url, pull);
+    expect(small.headers.get('content-encoding')).toBeNull();
+    const mutations = Array.from({ length: 100 }, (_, i) => ({
+      clientId: 'b',
+      mutationId: i + 1,
+      table: 't',
+      rowId: `row-${i}`,
+      hlc: { wallMs: Date.now(), logical: i, nodeId: 2 },
+      patch: { title: `Row ${i}` },
+    }));
+    await postFrame(host.url, { kind: 'push', clientId: 'b', mutations, authorityId: null });
+    const large = await postFrame(host.url, pull);
+    expect(large.headers.get('content-encoding')).toBe('gzip');
+    expect(large.headers.get('vary')).toContain('Accept-Encoding');
+    const page = decodeFrame(new Uint8Array(await large.arrayBuffer()));
+    expect(page).toMatchObject({ kind: 'pullDelta', hasMore: false });
   });
 });
