@@ -191,9 +191,10 @@ export class EdgeSyncCoordinator extends DurableObject<EdgeEnv> implements SyncT
     principal: Principal = ANONYMOUS,
   ): Promise<PullBundle> {
     const { maxPullRecords } = this.config;
-    return Promise.resolve(
-      this.getAuthority().pull(clientId, sinceVersion, maxPullRecords, shape, principal),
-    );
+    const page = this.getAuthority().pull(clientId, sinceVersion, maxPullRecords, shape, principal);
+    // Stored fields are in objects without a prototype, which RPC refuses to serialize.
+    const records = page.records.map((record) => ({ ...record, data: { ...record.data } }));
+    return Promise.resolve({ ...page, records });
   }
 
   /** Purges tombstones committed before `committedBeforeMs` (defaults to `Date.now() - retention`). */

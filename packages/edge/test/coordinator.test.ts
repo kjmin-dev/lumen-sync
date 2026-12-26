@@ -675,3 +675,24 @@ describe('EdgeSyncCoordinator compaction alarm', () => {
     expect(page).toMatchObject({ kind: 'pullDelta', hasMore: false });
   });
 });
+
+it('serves push and pull to other Workers over RPC', async () => {
+  const entryPoint = fileURLToPath(new URL('../e2e/fixture/rpc-worker.ts', import.meta.url));
+  const host = await startEdgeMiniflare({ entryPoint });
+  try {
+    const response = await fetch(host.url);
+    expect(await response.text().then((text) => (response.ok ? JSON.parse(text) : text))).toEqual({
+      resyncs: 1,
+      followed: true,
+      pending: 0,
+      sent: [0, 0],
+      rows: [
+        { id: 'x', v: 1 },
+        { id: 'y', v: 2 },
+        { id: 'z', v: 3 },
+      ],
+    });
+  } finally {
+    await host.stop();
+  }
+});
