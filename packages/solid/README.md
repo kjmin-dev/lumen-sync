@@ -1,6 +1,6 @@
 # @lumen-sync/solid
 
-Solid bindings for [Lumen Sync](https://github.com/kjmin-dev/lumen-sync#readme), a local-first sync engine. A component renders again only when the rows it reads change.
+Solid bindings for [Lumen Sync](https://github.com/kjmin-dev/lumen-sync#readme), a local-first sync engine. Reactive expressions reading a query re-run only when its rows change.
 
 > **Alpha.** The API, the wire protocol, and the storage schemas may change between versions. Upgrade clients and the server together.
 
@@ -42,7 +42,7 @@ export const App = () => (
 );
 ```
 
-`useSyncStatus()` reports the unsent writes and the sync version, and `useConnection(client)` the state of a `WebSocketSyncClient`.
+`useSyncStatus()` reports the unsent writes and the sync version, and `useConnection(client)` reports the state of a `WebSocketSyncClient` (both return accessors).
 
 The client and the server are described in [`@lumen-sync/core`](https://github.com/kjmin-dev/lumen-sync/tree/main/packages/core#readme).
 

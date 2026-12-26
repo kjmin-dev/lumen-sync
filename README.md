@@ -31,7 +31,7 @@ Lumen Sync gives web and native clients instant optimistic writes, offline mutat
 
 - [Getting started](docs/getting-started.md): a shared, offline-capable task list with React.
 - [Shapes, identities, and permissions](docs/authorization.md): who receives and changes which rows.
-- [Deployment and operation](docs/operations.md): your own server or Cloudflare, backups, limits, troubleshooting.
+- [Deployment and operation](docs/operations.md): your own server or Cloudflare, backups, limits, and troubleshooting.
 - [API reference](docs/api.md): the TypeScript packages.
 - [Design](docs/design.md): the consistency model and the wire protocol.
 
@@ -40,7 +40,7 @@ Lumen Sync gives web and native clients instant optimistic writes, offline mutat
 The packages are in alpha: APIs, the wire protocol, and storage schemas may still change between versions.
 
 ```sh
-npm install @lumen-sync/core @lumen-sync/react # or solid, svelte, vue
+npm install @lumen-sync/core @lumen-sync/react # or @lumen-sync/solid, @lumen-sync/svelte, @lumen-sync/vue
 npm install @lumen-sync/opfs                   # keeps the replica in the browser
 npm install @lumen-sync/edge                   # an authority on Cloudflare Workers
 ```

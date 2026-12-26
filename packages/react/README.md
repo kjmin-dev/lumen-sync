@@ -37,7 +37,7 @@ export const App = () => (
 );
 ```
 
-`useSyncStatus()` reports the unsent writes and the sync version, and `useConnection(client)` the state of a `WebSocketSyncClient`.
+`useSyncStatus()` reports the unsent writes and the sync version, and `useConnection(client)` reports the state of a `WebSocketSyncClient`.
 
 The client and the server are described in [`@lumen-sync/core`](https://github.com/kjmin-dev/lumen-sync/tree/main/packages/core#readme).
 

@@ -8,7 +8,7 @@ Vue bindings for [Lumen Sync](https://github.com/kjmin-dev/lumen-sync#readme), a
 npm install @lumen-sync/core @lumen-sync/vue
 ```
 
-Needs Vue 3.5.
+Needs Vue 3.5 or later.
 
 ## Use
 
@@ -46,7 +46,7 @@ const mutate = useMutate();
 </template>
 ```
 
-`useSyncStatus()` reports the unsent writes and the sync version, and `useConnection(client)` the state of a `WebSocketSyncClient`.
+`useSyncStatus()` reports the unsent writes and the sync version, and `useConnection(client)` reports the state of a `WebSocketSyncClient` (both return shallow refs).
 
 The client and the server are described in [`@lumen-sync/core`](https://github.com/kjmin-dev/lumen-sync/tree/main/packages/core#readme).
 

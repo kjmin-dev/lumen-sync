@@ -1,6 +1,6 @@
 # @lumen-sync/svelte
 
-Svelte bindings for [Lumen Sync](https://github.com/kjmin-dev/lumen-sync#readme), a local-first sync engine. A component renders again only when the rows it reads change.
+Svelte bindings for [Lumen Sync](https://github.com/kjmin-dev/lumen-sync#readme), a local-first sync engine. Readers of a query's `.current` re-run only when its rows change.
 
 > **Alpha.** The API, the wire protocol, and the storage schemas may change between versions. Upgrade clients and the server together.
 
@@ -40,7 +40,7 @@ Needs Svelte 5.40 or later.
 {/each}
 ```
 
-`useSyncStatus()` reports the unsent writes and the sync version, and `useConnection(client)` the state of a `WebSocketSyncClient`.
+`useSyncStatus()` reports the unsent writes and the sync version, and `useConnection(client)` reports the state of a `WebSocketSyncClient` (both return `{ current }` objects).
 
 The client and the server are described in [`@lumen-sync/core`](https://github.com/kjmin-dev/lumen-sync/tree/main/packages/core#readme).
 

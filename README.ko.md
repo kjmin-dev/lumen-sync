@@ -31,20 +31,20 @@
 
 문서는 영어로 되어 있습니다.
 
-- [시작하기](docs/getting-started.md): 오프라인에서도 되는 공유 할 일 목록을 React로 만듭니다.
-- [Shape, 신원, 권한](docs/authorization.md): 누가 어떤 행을 받고 바꾸는지 정합니다.
+- [시작하기](docs/getting-started.md): 오프라인에서도 동작하는 공유 할 일 목록을 React로 만듭니다.
+- [Shape, 인증, 권한](docs/authorization.md): 누가 어떤 행을 받고 수정할 수 있는지 정합니다.
 - [배포와 운영](docs/operations.md): 직접 운영하는 서버와 Cloudflare, 백업, 제한, 문제 해결을 다룹니다.
 - [API 레퍼런스](docs/api.md): TypeScript 패키지의 API입니다.
 - [설계](docs/design.md): 일관성 모델과 통신 프로토콜입니다.
 
 ## 설치
 
-아직 알파 단계라 버전 사이에 API, 통신 형식, 저장 스키마가 바뀔 수 있습니다.
+아직 알파 단계라 버전이 올라가면서 API, 통신 프로토콜, 저장 스키마가 바뀔 수 있습니다.
 
 ```sh
-npm install @lumen-sync/core @lumen-sync/react # 또는 solid, svelte, vue
+npm install @lumen-sync/core @lumen-sync/react # 또는 @lumen-sync/solid, @lumen-sync/svelte, @lumen-sync/vue
 npm install @lumen-sync/opfs                   # 브라우저에 replica 저장
-npm install @lumen-sync/edge                   # Cloudflare Workers용 authority
+npm install @lumen-sync/edge                   # Cloudflare Workers용 서버(authority)
 ```
 
 `lumen-sync-server` 실행 파일은 [릴리스 페이지](https://github.com/kjmin-dev/lumen-sync/releases)에서 받을 수 있습니다. Rust 크레이트는 crates.io에 없으므로 git 의존성으로 사용합니다.
