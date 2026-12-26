@@ -15,7 +15,7 @@ import { utf8ByteLength } from './lww.js';
  * together with the session's rooms and identity.
  */
 export const MAX_SHAPE_BYTES = 8 * 1024;
-/** Longest rejection reason kept, in bytes. */
+/** Longest reason, table, and row id a rejection keeps, in bytes. */
 const MAX_REASON_BYTES = 512;
 /** Rejections remembered per client, so a retry whose first answer was lost reports them again. */
 const MAX_STORED_REJECTIONS = 256;
@@ -138,8 +138,8 @@ function truncateUtf8(text: string, maxBytes: number): string {
 export function rejectionOf(m: PendingMutation, reason: string): MutationRejection {
   return {
     mutationId: m.mutationId,
-    table: m.table,
-    rowId: m.rowId,
+    table: truncateUtf8(m.table, MAX_REASON_BYTES),
+    rowId: truncateUtf8(m.rowId, MAX_REASON_BYTES),
     reason: truncateUtf8(reason, MAX_REASON_BYTES),
   };
 }

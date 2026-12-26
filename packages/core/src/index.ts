@@ -24,6 +24,7 @@ export {
   PersistedReplica,
   type ReplicaStore,
 } from './persistence.js';
+export { DEFAULT_MUTATION_LIMITS, type MutationLimits } from './limits.js';
 export { type PeerPresence, PresenceRoom } from './presence.js';
 export {
   type Shape,
@@ -50,6 +51,7 @@ export {
 export {
   AUTHORITY_RESET_CODES,
   DEFAULT_PUSH_BATCH,
+  DEFAULT_PUSH_BYTES,
   type EdgeSyncCoordinator,
   type FetchLike,
   HttpSyncTransport,

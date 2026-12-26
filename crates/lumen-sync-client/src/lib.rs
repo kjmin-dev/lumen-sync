@@ -12,10 +12,12 @@ mod engine;
 mod session;
 mod ws;
 
-pub use engine::{Fields, RebaseOutcome, ResyncReason, Row, Rows, SyncEngine, SyncStatus};
+pub use engine::{
+    Fields, MAX_MUTATION_BYTES, RebaseOutcome, ResyncReason, Row, Rows, SyncEngine, SyncStatus,
+};
 pub use lumen_sync_core::{
-    Condition, Hlc, MutationEnvelope, Op, PresenceState, PullPage, Rejection, Shape, SyncError,
-    SyncFrame, TableShape,
+    Condition, Hlc, MutationEnvelope, Op, PresenceState, PullPage, PushLimits, Rejection, Shape,
+    SyncError, SyncFrame, TableShape,
 };
 pub use session::{
     Action, ConnectionSnapshot, ConnectionState, Event, Peer, Presence, Session, SessionError,

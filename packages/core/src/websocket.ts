@@ -1,6 +1,7 @@
 import type { RebaseOutcome, SyncEngine } from './engine.js';
+import { checkIdentifier, DEFAULT_MUTATION_LIMITS, pushBatches } from './limits.js';
 import { type PeerPresence, PresenceRoom } from './presence.js';
-import { AUTHORITY_RESET_CODES, chunk, DEFAULT_PUSH_BATCH } from './transport.js';
+import { AUTHORITY_RESET_CODES, DEFAULT_PUSH_BATCH, DEFAULT_PUSH_BYTES } from './transport.js';
 import { decodeFrame, encodeFrame, type PresenceState, type SyncFrame } from './wire.js';
 
 /** Subprotocol the authority expects; it echoes it back on upgrade. */
@@ -9,6 +10,15 @@ export const WS_PROTOCOL = 'lumen-sync.v1';
 export const WS_BEARER_PREFIX = 'lumen-sync.bearer.';
 
 const OPEN = 1;
+
+/** Protocol error, unsupported data, policy violation, message too big: resending will not help. */
+const REFUSAL_CLOSE_CODES: ReadonlySet<number> = new Set([1002, 1003, 1008, 1009]);
+
+/** A cursor coordinate as the wire carries it: a 32-bit integer. */
+function coordinate(value: number): number {
+  if (!Number.isFinite(value)) throw new RangeError('presence coordinates must be finite');
+  return Math.min(0x7fff_ffff, Math.max(-0x8000_0000, Math.round(value)));
+}
 
 /** Events the client listens to, typed as in the DOM's `WebSocketEventMap`. */
 export interface WebSocketEvents {
@@ -45,7 +55,10 @@ export type ConnectionState = 'connecting' | 'open' | 'backoff' | 'offline' | 'f
 
 export interface WebSocketSyncSnapshot {
   readonly connection: ConnectionState;
-  /** Consecutive failed attempts; reset by the first complete page of a session. */
+  /**
+   * Consecutive failed attempts; reset by the first complete page of a session, or after a refusal
+   * by the first `pong`.
+   */
   readonly attempt: number;
   /** Sessions opened so far. */
   readonly sessions: number;
@@ -73,6 +86,9 @@ export interface WebSocketSyncOptions {
   /** Drop and reconnect when nothing arrived for this long (half-open sockets). */
   readonly heartbeatTimeoutMs?: number;
   readonly maxPushBatch?: number;
+  readonly maxPushBytes?: number;
+  /** Rooms this replica may join. The authority allows 16 per session by default. */
+  readonly maxPresenceRooms?: number;
   /** Consecutive resyncs started without one completing before the client gives up. */
   readonly maxResyncs?: number;
   readonly presenceTtlMs?: number;
@@ -111,6 +127,8 @@ export class WebSocketSyncClient {
   private readonly heartbeatMs: number;
   private readonly heartbeatTimeoutMs: number;
   private readonly maxPushBatch: number;
+  private readonly maxPushBytes: number;
+  private readonly maxPresenceRooms: number;
   private readonly maxResyncs: number;
   private readonly random: () => number;
   private readonly now: () => number;
@@ -122,6 +140,8 @@ export class WebSocketSyncClient {
   private sentEpoch = 0;
   /** `subscriptionEpoch` the current socket subscribed with. */
   private subscribedEpoch = 0;
+  /** The authority refused something this client sent, and no session has outlived it yet. */
+  private refused = false;
   /** Resyncs started since the last complete page. */
   private resyncStreak = 0;
   private lastInboundMs = 0;
@@ -152,6 +172,8 @@ export class WebSocketSyncClient {
     this.heartbeatMs = options.heartbeatMs ?? 10_000;
     this.heartbeatTimeoutMs = options.heartbeatTimeoutMs ?? this.heartbeatMs * 2.5;
     this.maxPushBatch = options.maxPushBatch ?? DEFAULT_PUSH_BATCH;
+    this.maxPushBytes = options.maxPushBytes ?? DEFAULT_PUSH_BYTES;
+    this.maxPresenceRooms = options.maxPresenceRooms ?? 16;
     this.maxResyncs = options.maxResyncs ?? 3;
     this.random = options.random ?? Math.random;
     this.now = options.now ?? Date.now;
@@ -198,9 +220,24 @@ export class WebSocketSyncClient {
   /**
    * Publishes this replica's cursor in `room` (joining it) and keeps it alive on every
    * heartbeat. Returns `false` when not connected; the state is still sent once connected.
+   * Coordinates are rounded. Throws on a state the authority would refuse: it is sent again on
+   * every session, so it would end each of them.
    */
   sendPresence(state: Omit<PresenceState, 'clientId'>): boolean {
-    const full: PresenceState = { ...state, clientId: this.engine.clientId };
+    checkIdentifier('room', state.room, DEFAULT_MUTATION_LIMITS);
+    if (state.selectionId !== null && state.selectionId !== '') {
+      checkIdentifier('selectionId', state.selectionId, DEFAULT_MUTATION_LIMITS);
+    }
+    if (!this.ownPresence.has(state.room) && this.ownPresence.size >= this.maxPresenceRooms) {
+      throw new RangeError(`a replica may join at most ${this.maxPresenceRooms} presence rooms`);
+    }
+    const full: PresenceState = {
+      room: state.room,
+      clientId: this.engine.clientId,
+      cursorX: coordinate(state.cursorX),
+      cursorY: coordinate(state.cursorY),
+      selectionId: state.selectionId,
+    };
     this.ownPresence.set(state.room, full);
     return this.send({ kind: 'presence', state: full });
   }
@@ -267,6 +304,7 @@ export class WebSocketSyncClient {
       if (event.code !== 1000 && event.code !== 1005) {
         this.recordError('socket_closed', `closed with ${event.code} ${event.reason}`.trim());
       }
+      if (REFUSAL_CLOSE_CODES.has(event.code)) this.refused = true;
       this.scheduleReconnect();
     });
   }
@@ -314,7 +352,9 @@ export class WebSocketSyncClient {
         }
         if (!frame.hasMore && this.engine.getStatus().resyncing === null) {
           this.resyncStreak = 0;
-          if (this.snapshot.attempt !== 0) this.update({ attempt: 0 });
+          // Pages arrive before the authority answers what was sent, so after a refusal they do
+          // not show that this session gets any further than the last one.
+          if (this.snapshot.attempt !== 0 && !this.refused) this.update({ attempt: 0 });
           // A completed authority resync renumbered the queue: send it now.
           this.flushPending();
         }
@@ -325,7 +365,13 @@ export class WebSocketSyncClient {
         this.update({ presenceRevision: this.snapshot.presenceRevision + 1 });
         return;
       case 'pong':
-        this.update({ rttMs: Math.max(0, this.now() - frame.sentAtMs), rttAtMs: this.now() });
+        // Frames are answered in order: everything sent before this ping was accepted.
+        this.refused = false;
+        this.update({
+          attempt: 0,
+          rttMs: Math.max(0, this.now() - frame.sentAtMs),
+          rttAtMs: this.now(),
+        });
         return;
       case 'pushAck':
         this.engine.reportRejections(frame.receipt.rejections);
@@ -338,6 +384,7 @@ export class WebSocketSyncClient {
         } else {
           // Pushes already in flight after a rejected one would only hit `mutation_gap`; a new
           // session resends every pending mutation from the acknowledged watermark.
+          this.refused = true;
           this.dropSocket(frame.code);
         }
         return;
@@ -355,7 +402,7 @@ export class WebSocketSyncClient {
     }
     const unsent = this.engine.pushableMutations().filter((m) => m.mutationId > this.sentThrough);
     const { clientId, authorityId } = this.engine;
-    for (const mutations of chunk(unsent, this.maxPushBatch)) {
+    for (const mutations of pushBatches(unsent, this.maxPushBatch, this.maxPushBytes)) {
       if (!this.send({ kind: 'push', clientId, mutations, authorityId })) return;
       this.sentThrough = mutations.at(-1)?.mutationId ?? this.sentThrough;
     }

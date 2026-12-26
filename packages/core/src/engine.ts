@@ -1,4 +1,12 @@
 import { HlcClock, type HlcTimestamp } from './hlc.js';
+import {
+  checkedPatch,
+  checkIdentifier,
+  DEFAULT_MUTATION_LIMITS,
+  mutationBytes,
+  type MutationLimits,
+  readableMutation,
+} from './limits.js';
 import type { Shape } from './shape.js';
 import type { MutationRejection } from './wire.js';
 
@@ -233,6 +241,7 @@ function checkRestorable(state: ReplicaState): void {
  */
 export class SyncEngine {
   readonly clientId: string;
+  private readonly limits: MutationLimits;
   private clock: HlcClock;
   /** Authoritative state. Written only by `rebase`. */
   private baseTables: TableMap = new Map();
@@ -263,22 +272,35 @@ export class SyncEngine {
   private durableSeq = 0;
   private readonly pendingSeq = new Map<number, number>();
 
-  constructor(clientId: string, nodeId: number, maxDriftMs = 60_000) {
-    if (clientId.length === 0) throw new TypeError('clientId must not be empty');
+  constructor(
+    clientId: string,
+    nodeId: number,
+    maxDriftMs = 60_000,
+    limits: MutationLimits = DEFAULT_MUTATION_LIMITS,
+  ) {
+    checkIdentifier('clientId', clientId, limits);
+    if (!Number.isInteger(nodeId) || nodeId < 0 || nodeId > 0xffff_ffff) {
+      throw new RangeError('nodeId must be an unsigned 32-bit integer');
+    }
     this.clientId = clientId;
+    this.limits = limits;
     this.clock = new HlcClock(nodeId, 0, maxDriftMs);
     this.statusSnapshot = this.computeStatus();
   }
 
   /** Recreates a replica from `exportState()` output (for example a `ReplicaStore`'s copy). */
-  static restore(state: ReplicaState, maxDriftMs = 60_000): SyncEngine {
+  static restore(
+    state: ReplicaState,
+    maxDriftMs = 60_000,
+    limits: MutationLimits = DEFAULT_MUTATION_LIMITS,
+  ): SyncEngine {
     checkRestorable(state);
-    const engine = new SyncEngine(state.clientId, state.clock.nodeId, maxDriftMs);
+    const engine = new SyncEngine(state.clientId, state.clock.nodeId, maxDriftMs, limits);
     // The clock resumes where it stopped, so it never reissues a timestamp.
     const { nodeId, wallMs, logical } = state.clock;
     engine.clock = new HlcClock(nodeId, wallMs, maxDriftMs, logical);
     for (const row of state.rows) setRow(engine.baseTables, row.table, row.rowId, row.data);
-    engine.pending = state.pending.map((m) => Object.freeze({ ...m }));
+    engine.pending = state.pending.map((m) => Object.freeze({ ...readableMutation(m) }));
     engine.nextMutationId = state.nextMutationId;
     engine.ackedMutationId = state.ackedMutationId;
     engine.serverVersion = state.serverVersion;
@@ -429,24 +451,33 @@ export class SyncEngine {
     return { ...this.meta(), clientId: this.clientId, rows, pending: [...this.pending] };
   }
 
+  /**
+   * Writes `patch` to the row (`null` deletes it) and queues it for the authority.
+   *
+   * Throws, changing nothing, when the authority would refuse the write (see `MutationLimits`):
+   * mutations are sent in order, so one that cannot be delivered would hold up every later one.
+   */
   mutate(
     table: string,
     rowId: string,
     patch: RowFields | null,
     nowMs = Date.now(),
   ): PendingMutation {
-    if (table.length === 0 || rowId.length === 0) {
-      throw new TypeError('table and rowId must not be empty');
-    }
-    const hlc = this.clock.tick(nowMs);
-    const entry: PendingMutation = Object.freeze({
+    checkIdentifier('table', table, this.limits);
+    checkIdentifier('rowId', rowId, this.limits);
+    const draft = {
       clientId: this.clientId,
       mutationId: this.nextMutationId,
       table,
       rowId,
-      hlc,
-      patch: patch === null ? null : Object.freeze({ ...patch }),
-    });
+      hlc: this.clock.snapshot(),
+      patch: patch === null ? null : checkedPatch(patch, this.limits),
+    };
+    const { maxMutationBytes } = this.limits;
+    if (mutationBytes(draft, maxMutationBytes) > maxMutationBytes) {
+      throw new RangeError(`the mutation is longer than ${maxMutationBytes} bytes as JSON`);
+    }
+    const entry: PendingMutation = Object.freeze({ ...draft, hlc: this.clock.tick(nowMs) });
     this.nextMutationId += 1;
     this.pending.push(entry);
     applyRowPatch(this.projectedTables, table, rowId, entry.patch);

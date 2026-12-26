@@ -171,7 +171,10 @@ async fn two_replicas_converge_and_see_each_other() {
             cursor_y: 4,
             selection_id: Some("a00".to_owned()),
         };
-        replica.session.send_presence(&replica.engine, cursor);
+        replica
+            .session
+            .send_presence(&replica.engine, cursor)
+            .expect("room");
         replica.flush();
         // A room's presence reaches only those who joined it before. Frames of a session are
         // handled in order, so once this write is acknowledged, `replica` has joined.

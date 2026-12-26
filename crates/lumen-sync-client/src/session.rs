@@ -7,9 +7,11 @@
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
-use lumen_sync_core::{PresenceState, PullPage, Rejection, SyncFrame};
+use lumen_sync_core::{
+    MutationEnvelope, PresenceState, PullPage, PushLimits, Rejection, SyncError, SyncFrame,
+};
 
-use crate::engine::{RebaseOutcome, ResyncReason, SyncEngine};
+use crate::engine::{RebaseOutcome, ResyncReason, SyncEngine, mutation_bytes};
 
 /// Error codes after which the base and mutation ids no longer match the authority: it was
 /// replaced (`authority_mismatch`) or restored from an older backup (`version_ahead`).
@@ -24,8 +26,12 @@ pub struct SessionOptions {
     pub heartbeat_timeout: Duration,
     /// Mutations per push frame. The authority accepts 1,000 by default.
     pub max_push_batch: usize,
+    /// JSON bytes per push frame. The authority reads messages of up to 4 MiB by default.
+    pub max_push_bytes: usize,
     /// Consecutive resyncs started without one completing before the session gives up.
     pub max_resyncs: u32,
+    /// Rooms this replica may join. The authority allows 16 per session by default.
+    pub max_presence_rooms: usize,
     /// How long a peer's presence stays visible without an update.
     pub presence_ttl: Duration,
     /// Jitter source in `[0, 1)`.
@@ -39,7 +45,9 @@ impl Default for SessionOptions {
             max_backoff: Duration::from_secs(10),
             heartbeat_timeout: Duration::from_secs(25),
             max_push_batch: 500,
+            max_push_bytes: 1024 * 1024,
             max_resyncs: 3,
+            max_presence_rooms: 16,
             presence_ttl: Duration::from_secs(15),
             random: system_random,
         }
@@ -111,7 +119,8 @@ pub struct SessionError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectionSnapshot {
     pub connection: ConnectionState,
-    /// Consecutive failed attempts; reset by the first complete page of a session.
+    /// Consecutive failed attempts; reset by the first complete page of a session, or after a
+    /// refusal by the first `pong`.
     pub attempt: u32,
     /// Sockets opened so far.
     pub sessions: u64,
@@ -160,6 +169,8 @@ pub struct Session {
     reported_epoch: u64,
     rejections: Vec<Rejection>,
     /// Resyncs started since the last complete page.
+    /// The authority refused something this session sent, and no socket has outlived it yet.
+    refused: bool,
     resync_streak: u32,
     last_inbound_ms: u64,
     own_presence: BTreeMap<String, Presence>,
@@ -182,6 +193,7 @@ impl Session {
             reported_through: 0,
             reported_epoch: 0,
             rejections: Vec::new(),
+            refused: false,
             resync_streak: 0,
             last_inbound_ms: 0,
             own_presence: BTreeMap::new(),
@@ -257,9 +269,32 @@ impl Session {
 
     /// Publishes this replica's cursor in its room (joining it) and keeps it alive on every
     /// heartbeat. While disconnected it is sent once connected.
-    pub fn send_presence(&mut self, engine: &SyncEngine, presence: Presence) {
+    ///
+    /// Fails on a presence the authority would refuse: it is sent again on every socket, so it
+    /// would end each of them.
+    pub fn send_presence(
+        &mut self,
+        engine: &SyncEngine,
+        presence: Presence,
+    ) -> Result<(), SyncError> {
+        let max = PushLimits::default().max_identifier_bytes;
+        let selection = presence.selection_id.as_deref().unwrap_or_default();
+        if presence.room.is_empty() || presence.room.len() > max || selection.len() > max {
+            return Err(SyncError::LimitExceeded(format!(
+                "a presence room takes 1 to {max} bytes and a selection up to {max}"
+            )));
+        }
+        if !self.own_presence.contains_key(&presence.room)
+            && self.own_presence.len() >= self.options.max_presence_rooms
+        {
+            return Err(SyncError::LimitExceeded(format!(
+                "a replica may join at most {} presence rooms",
+                self.options.max_presence_rooms
+            )));
+        }
         self.send_own_presence(engine, &presence);
         self.own_presence.insert(presence.room.clone(), presence);
+        Ok(())
     }
 
     /// Peers seen in any joined room within the presence TTL, ordered by client id.
@@ -354,7 +389,11 @@ impl Session {
                     Ok(RebaseOutcome::Applied) => {
                         if !has_more {
                             self.resync_streak = 0;
-                            self.snapshot.attempt = 0;
+                            // Pages arrive before the authority answers what was sent, so after
+                            // a refusal they do not show that this session gets any further.
+                            if !self.refused {
+                                self.snapshot.attempt = 0;
+                            }
                             // A completed authority resync renumbered the queue: send it now.
                             self.flush(engine);
                         }
@@ -377,6 +416,9 @@ impl Session {
             }
             SyncFrame::Pong { sent_at_ms } => {
                 self.snapshot.rtt_ms = Some(now_ms.saturating_sub(sent_at_ms));
+                // Frames are answered in order: everything sent before the ping was accepted.
+                self.refused = false;
+                self.snapshot.attempt = 0;
             }
             SyncFrame::PushAck { receipt } => {
                 if self.reported_epoch != engine.mutation_epoch() {
@@ -398,6 +440,7 @@ impl Session {
                 } else {
                     // Pushes already in flight after a rejected one would only hit
                     // `mutation_gap`; a new session resends from the acknowledged watermark.
+                    self.refused = true;
                     self.drop_socket(engine, &code, message);
                 }
             }
@@ -419,7 +462,11 @@ impl Session {
         }
         let queue = engine.pushable();
         let from = queue.partition_point(|m| m.mutation_id <= self.sent_through);
-        for batch in queue[from..].chunks(self.options.max_push_batch.max(1)) {
+        for batch in batches(
+            &queue[from..],
+            self.options.max_push_batch,
+            self.options.max_push_bytes,
+        ) {
             self.send(&SyncFrame::Push {
                 client_id: engine.client_id().to_owned(),
                 mutations: batch.to_vec(),
@@ -522,6 +569,28 @@ impl Session {
             message,
         });
     }
+}
+
+/// Splits a queue into consecutive pushes. A mutation above `max_bytes` gets one of its own.
+fn batches(
+    mut queue: &[MutationEnvelope],
+    max_count: usize,
+    max_bytes: usize,
+) -> impl Iterator<Item = &[MutationEnvelope]> {
+    std::iter::from_fn(move || {
+        let mut bytes = 0_usize;
+        let fitting = queue
+            .iter()
+            .take(max_count)
+            .take_while(|m| {
+                bytes = bytes.saturating_add(mutation_bytes(m));
+                bytes <= max_bytes
+            })
+            .count();
+        let (batch, rest) = queue.split_at_checked(fitting.max(1))?;
+        queue = rest;
+        Some(batch)
+    })
 }
 
 fn millis(duration: Duration) -> u64 {
@@ -649,6 +718,48 @@ mod tests {
         session.engine_changed(&engine);
         session.engine_changed(&engine);
         assert_eq!(pushed_ids(&drain(&mut session).1), [vec![4]]);
+    }
+
+    #[test]
+    fn pushes_are_split_by_size_as_well() {
+        let mut engine = SyncEngine::new("c-test", 1).expect("engine");
+        let mut session = Session::new(SessionOptions {
+            max_push_bytes: 700,
+            ..options()
+        });
+        for (row, size) in [("a", 10), ("b", 400), ("c", 10), ("d", 900), ("e", 10)] {
+            let patch = Fields::from_iter([("n".to_owned(), json!("x".repeat(size)))]);
+            engine
+                .mutate("tasks", row, Some(patch), NOW)
+                .expect("mutate");
+        }
+        session.start(&engine);
+        session.handle(&mut engine, Event::Opened { conn: 1 }, NOW);
+        let pushed = pushed_ids(&drain(&mut session).1);
+        assert_eq!(pushed, [vec![1, 2], vec![3], vec![4], vec![5]]);
+    }
+
+    /// The first page of a session arrives before the answer to its pushes, so it must not reset
+    /// the backoff of a queue that is refused every time.
+    #[test]
+    fn repeated_refusals_back_off_until_a_session_outlives_them() {
+        let (mut engine, mut session) = setup();
+        write(&mut engine, "a");
+        open(&mut engine, &mut session);
+        let mut delays = Vec::new();
+        for conn in 1..=4 {
+            session.handle(&mut engine, message(conn, &delta(1, 0, "x")), NOW);
+            session.handle(&mut engine, message(conn, &error("limit_exceeded")), NOW);
+            delays.extend(drain(&mut session).0.into_iter().map(|(_, delay)| delay));
+            session.handle(&mut engine, Event::Opened { conn: conn + 1 }, NOW);
+        }
+        assert_eq!(delays, [125, 250, 500, 1_000].map(Duration::from_millis));
+        session.handle(
+            &mut engine,
+            message(5, &SyncFrame::Pong { sent_at_ms: NOW }),
+            NOW,
+        );
+        assert_eq!(session.snapshot().attempt, 0);
     }
 
     #[test]
@@ -821,7 +932,15 @@ mod tests {
             cursor_y: 2,
             selection_id: None,
         };
-        session.send_presence(&engine, own);
+        session.send_presence(&engine, own.clone()).expect("room");
+        for (room, selection_id) in [("", None), ("r2", Some("x".repeat(257)))] {
+            let refused = Presence {
+                room: room.to_owned(),
+                selection_id,
+                ..own.clone()
+            };
+            assert!(session.send_presence(&engine, refused).is_err());
+        }
         session.start(&engine);
         session.handle(&mut engine, Event::Opened { conn: 1 }, NOW);
         let sent = drain(&mut session).1;

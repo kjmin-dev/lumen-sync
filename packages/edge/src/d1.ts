@@ -398,7 +398,14 @@ export class D1Authority implements SyncTransport {
           firstVersion: null,
           left: {},
         };
-        const outcome = applyMutation(this.policy, principal, m, row, serverVersion + 1);
+        const outcome = applyMutation(
+          this.policy,
+          this.limits,
+          principal,
+          m,
+          row,
+          serverVersion + 1,
+        );
         if (outcome.rejection) {
           client.rejections.push(outcome.rejection);
           rejections.push(outcome.rejection);

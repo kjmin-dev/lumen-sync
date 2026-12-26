@@ -155,6 +155,31 @@ describe('SqliteAuthority (DO SQLite semantics)', () => {
     });
   });
 
+  it('consumes and reports mutations it cannot store, and applies the ones behind them', () => {
+    const { storage } = createNodeSqlStorage();
+    const auth = new SqliteAuthority(storage, {
+      limits: { maxMutations: 10, maxFieldsPerPatch: 2, maxIdentifierBytes: 6, maxValueBytes: 5 },
+    });
+    const nested = { a: { deep: 1 } } as unknown as RowFields;
+    const push = [
+      mutation('c1', 1, 'r1', hlc(NOW), { a: '123456' }),
+      mutation('c1', 2, 'r1', hlc(NOW), { a: 1, b: 2, c: 3 }),
+      mutation('c1', 3, 'r1', hlc(NOW), { '한글!': 1 }),
+      mutation('c1', 4, 'x'.repeat(5_000), hlc(NOW), null),
+      mutation('c1', 5, 'r1', hlc(NOW), nested),
+      mutation('c1', 6, 'r1', hlc(NOW), { a: 'ok' }),
+    ];
+    const receipt = auth.applyPush('c1', push, null, NOW);
+    expect(receipt).toMatchObject({ appliedCount: 1, lastMutationId: 6, serverVersion: 1 });
+    expect(receipt.rejections.map((r) => r.mutationId)).toEqual([1, 2, 3, 4, 5]);
+    expect(receipt.rejections[0]?.reason).toBe(
+      'invalid mutation: field `a` is longer than 5 bytes',
+    );
+    expect(receipt.rejections[3]?.rowId).toHaveLength(512);
+    expect(auth.applyPush('c1', push, null, NOW).rejections).toEqual(receipt.rejections);
+    expect(auth.pull('c1', 0, 10).records.map((r) => r.data)).toEqual([{ a: 'ok' }]);
+  });
+
   it('is not blocked by a client whose clock has a full counter at the drift bound', () => {
     const { storage } = createNodeSqlStorage();
     const auth = new SqliteAuthority(storage, { maxDriftMs: 5_000 });
@@ -182,10 +207,10 @@ describe('SqliteAuthority (DO SQLite semantics)', () => {
       auth.applyPush('한글!', [mutation('한글!', 1, 'r1', hlc(NOW), { a: 1 })], null, NOW),
     ).toThrowError(expect.objectContaining({ status: 413, code: 'limit_exceeded' }));
 
-    // Value byte limit.
-    expect(() =>
-      auth.applyPush('c1', [mutation('c1', 1, 'r1', hlc(NOW), { a: '123456' })], null, NOW),
-    ).toThrowError(expect.objectContaining({ status: 413, code: 'limit_exceeded' }));
+    const batch = [1, 2, 3].map((id) => mutation('c1', id, 'r1', hlc(NOW), { a: id }));
+    expect(() => auth.applyPush('c1', batch, null, NOW)).toThrowError(
+      expect.objectContaining({ status: 413, code: 'limit_exceeded' }),
+    );
 
     // Authority mismatch rejected before touching storage.
     expect(() =>

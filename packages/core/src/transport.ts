@@ -1,4 +1,5 @@
 import type { PendingMutation, PullBundle, SyncEngine } from './engine.js';
+import { pushBatches } from './limits.js';
 import type { Shape } from './shape.js';
 import { decodeFrame, encodeFrame, type PushReceipt, type SyncFrame } from './wire.js';
 
@@ -138,6 +139,12 @@ function unexpected(expected: string, frame: SyncFrame): SyncHttpError {
  */
 export const DEFAULT_PUSH_BATCH = 500;
 
+/**
+ * JSON bytes per push frame. The authority refuses requests above its `--max-body-bytes` (default
+ * 4 MiB) without reading them, so long queues of large rows are split by size as well.
+ */
+export const DEFAULT_PUSH_BYTES = 1024 * 1024;
+
 export interface SyncRoundResult {
   /** Summed over every push of the round; `null` when there was nothing to push. */
   readonly receipt: PushReceipt | null;
@@ -151,6 +158,7 @@ export interface SyncRoundResult {
 
 export interface SyncOnceOptions {
   readonly maxPushBatch?: number;
+  readonly maxPushBytes?: number;
   /** Resyncs one round may start before giving up with `resync_loop`. Defaults to 3. */
   readonly maxResyncs?: number;
 }
@@ -163,14 +171,6 @@ export const AUTHORITY_RESET_CODES: ReadonlySet<string> = new Set([
   'authority_mismatch',
   'version_ahead',
 ]);
-
-/** Splits `items` into consecutive chunks of at most `size`. */
-export function chunk<T>(items: readonly T[], size: number): T[][] {
-  if (!Number.isSafeInteger(size) || size < 1) throw new RangeError('chunk size must be >= 1');
-  const out: T[][] = [];
-  for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
-  return out;
-}
 
 function addReceipts(total: PushReceipt | null, receipt: PushReceipt): PushReceipt {
   return {
@@ -186,6 +186,7 @@ interface Round {
   readonly transport: SyncTransport;
   readonly now: () => number;
   readonly maxPushBatch: number;
+  readonly maxPushBytes: number;
   readonly maxResyncs: number;
   receipt: PushReceipt | null;
   pages: number;
@@ -203,7 +204,7 @@ function countResync(round: Round): void {
   }
 }
 
-async function pushBatches(
+async function pushAll(
   round: Round,
   batches: readonly (readonly PendingMutation[])[],
 ): Promise<void> {
@@ -213,7 +214,7 @@ async function pushBatches(
   const receipt = await round.transport.push(engine.clientId, batch, engine.authorityId);
   round.receipt = addReceipts(round.receipt, receipt);
   engine.reportRejections(receipt.rejections);
-  await pushBatches(round, rest);
+  await pushAll(round, rest);
 }
 
 /**
@@ -252,7 +253,10 @@ async function syncRound(round: Round): Promise<PullBundle> {
   try {
     // An authority resync must finish (and renumber) before anything is pushed.
     if (engine.getStatus().resyncing === 'authority') await pullAllPages(round);
-    await pushBatches(round, chunk(engine.pushableMutations(), round.maxPushBatch));
+    await pushAll(
+      round,
+      pushBatches(engine.pushableMutations(), round.maxPushBatch, round.maxPushBytes),
+    );
     const bundle = await pullAllPages(round);
     // Renumbered during the pull: push the renumbered queue in another pass.
     if (engine.mutationEpoch !== epoch && engine.pushableMutations().length > 0) {
@@ -279,7 +283,8 @@ async function syncRound(round: Round): Promise<PullBundle> {
 }
 
 /**
- * One push + pull round: pushes every pushable mutation in batches of `maxPushBatch` (retries
+ * One push + pull round: pushes every pushable mutation in batches of at most
+ * `maxPushBatch` mutations and `maxPushBytes` (retries
  * are safe, the authority deduplicates them), then pulls every page since the engine's cursor
  * and rebases each one. Pending mutations are only retired by the last page, never by a push
  * acknowledgement or a partial page, so the projection never flickers back to stale base state.
@@ -300,6 +305,7 @@ export async function syncOnce(
     transport,
     now,
     maxPushBatch: options.maxPushBatch ?? DEFAULT_PUSH_BATCH,
+    maxPushBytes: options.maxPushBytes ?? DEFAULT_PUSH_BYTES,
     maxResyncs: options.maxResyncs ?? 3,
     receipt: null,
     pages: 0,
