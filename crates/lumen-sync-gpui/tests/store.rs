@@ -294,6 +294,12 @@ fn two_stores_sync_through_a_real_server(cx: &mut TestAppContext) {
             };
             store.send_presence(presence, cx);
         });
+        // A room's presence reaches only those who joined it before. Frames of a session are
+        // handled in order, so once this write is acknowledged, `store` has joined.
+        write(store, "tasks", "joined", "yes", cx);
+        wait_for(cx, "the join", |cx| {
+            store.read_with(cx, |store, cx| store.status().read(cx).pending_count == 0)
+        });
     }
     let connection = a.read_with(cx, |store, _| store.connection().clone());
     wait_for(cx, "b's cursor", |cx| {
