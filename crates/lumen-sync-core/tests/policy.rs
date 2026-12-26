@@ -437,6 +437,55 @@ fn conditions_match_the_shared_fixture() {
     }
 }
 
+/// Rows of other tables cost a shape nothing, however many there are.
+#[test]
+fn a_shape_reads_only_its_own_tables_in_version_order() {
+    let mut engine = memory();
+    let write = |id: u64, table: &str| MutationEnvelope {
+        client_id: "w".to_owned(),
+        mutation_id: id,
+        table: table.to_owned(),
+        row_id: format!("r{id}"),
+        hlc: Hlc::new(NOW, 0, 7),
+        patch: Some(json!({ "n": id })),
+    };
+    let push: Vec<_> = (1..=500)
+        .map(|id| match id % 100 {
+            10 => write(id, "a"),
+            20 | 30 => write(id, "b"),
+            _ => write(id, "noise"),
+        })
+        .collect();
+    engine.apply_push("w", &push, NOW).expect("push");
+    let shape = Shape {
+        tables: ["b", "a", "b", "empty"]
+            .map(|table| TableShape {
+                table: table.to_owned(),
+                r#where: vec![],
+            })
+            .to_vec(),
+    };
+    let (mut since, mut pages) = (0, Vec::<Vec<u64>>::new());
+    loop {
+        let page = engine
+            .pull_as(&Principal::anonymous(), "r", since, Some(&shape), 4, NOW)
+            .expect("page");
+        since = page.server_version;
+        pages.push(page.records.iter().map(|r| r.server_version).collect());
+        if !page.has_more {
+            break;
+        }
+    }
+    let expected: [Vec<u64>; 4] = [
+        vec![10, 20, 30, 110],
+        vec![120, 130, 210, 220],
+        vec![230, 310, 320, 330],
+        vec![410, 420, 430],
+    ];
+    assert_eq!(pages, expected);
+    assert_eq!(since, 500, "caught up with the noise as well");
+}
+
 #[test]
 fn schema_two_databases_migrate_and_keep_unowned_clients() {
     let dir = tempfile::tempdir().expect("dir");

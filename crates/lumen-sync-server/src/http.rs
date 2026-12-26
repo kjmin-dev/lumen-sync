@@ -1,7 +1,10 @@
 use std::convert::Infallible;
+use std::io::Write as _;
 use std::sync::Arc;
 use std::time::Instant;
 
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use http::header::{self, HeaderValue};
 use http::{HeaderMap, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
@@ -84,7 +87,7 @@ async fn route(
     let path = req.uri().path();
     match (req.method(), path) {
         (&Method::GET, "/healthz") => {
-            let version = app.authority.current_version().await?;
+            let version = app.authority.current_version()?;
             Ok(json_response(
                 StatusCode::OK,
                 &json!({
@@ -165,6 +168,7 @@ async fn sync_over_http(
     principal: Arc<Principal>,
 ) -> Result<Response<Body>, ApiError> {
     let headers = req.headers();
+    let gzip = accepts_gzip(headers);
     // Requiring the binary content type forces a CORS preflight for browser callers, so a
     // cross-site `no-cors` POST cannot reach the authority.
     let binary = headers
@@ -218,7 +222,37 @@ async fn sync_over_http(
 
     let frame = SyncFrame::decode(&bytes)?;
     let reply = exchange(frame, app, principal).await?;
-    Ok(binary_response(reply.encode()?))
+    binary_response(reply.encode()?, gzip).await
+}
+
+/// Replies below this are sent as they are: they fit one packet either way.
+const MIN_COMPRESSED_BYTES: usize = 1_024;
+
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|coding| {
+            let mut parts = coding.split(';').map(str::trim);
+            let named = parts.next().is_some_and(|n| n.eq_ignore_ascii_case("gzip"));
+            let refused = parts.any(|p| {
+                p.strip_prefix("q=")
+                    .and_then(|q| q.parse::<f32>().ok())
+                    .is_some_and(|q| q <= 0.0)
+            });
+            named && !refused
+        })
+}
+
+/// Pages repeat table, field, and key names in every record, so even the fastest level shrinks
+/// them several times over.
+fn compress(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+    let sink = Vec::with_capacity(bytes.len() / 4);
+    let mut encoder = GzEncoder::new(sink, Compression::fast());
+    encoder.write_all(bytes)?;
+    encoder.finish()
 }
 
 /// One request frame in, one reply frame out (the HTTP binding of `docs/design.md` §4).
@@ -274,13 +308,34 @@ pub(crate) fn error_response(err: &ApiError) -> Response<Body> {
     response
 }
 
-fn binary_response(bytes: Vec<u8>) -> Response<Body> {
+async fn binary_response(bytes: Vec<u8>, gzip: bool) -> Result<Response<Body>, ApiError> {
+    let gzip = gzip && bytes.len() >= MIN_COMPRESSED_BYTES;
+    let bytes = if gzip {
+        let failed = |err: String| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                format!("compression failed: {err}"),
+            )
+        };
+        tokio::task::spawn_blocking(move || compress(&bytes))
+            .await
+            .map_err(|err| failed(err.to_string()))?
+            .map_err(|err| failed(err.to_string()))?
+    } else {
+        bytes
+    };
     let mut response = Response::new(Body::new(Bytes::from(bytes)));
-    response.headers_mut().insert(
+    let headers = response.headers_mut();
+    headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/octet-stream"),
     );
-    response
+    headers.append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    if gzip {
+        headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
+    Ok(response)
 }
 
 fn json_response(status: StatusCode, body: &serde_json::Value) -> Response<Body> {
@@ -351,6 +406,18 @@ mod tests {
             client_id: client.to_owned(),
             shape: None,
         }
+    }
+
+    #[test]
+    fn gzip_is_used_only_when_the_caller_takes_it() {
+        let accepts = |value: &'static str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static(value));
+            accepts_gzip(&headers)
+        };
+        assert!(accepts("gzip") && accepts("br, GZIP;q=0.5, zstd"));
+        assert!(!accepts("br") && !accepts("gzip;q=0") && !accepts("x-gzip"));
+        assert!(!accepts_gzip(&HeaderMap::new()));
     }
 
     #[tokio::test]
@@ -445,7 +512,7 @@ mod tests {
             .await
             .expect_err("drift");
         assert_eq!(err.code, "clock_drift_exceeded");
-        assert_eq!(app.authority.current_version().await.expect("version"), 0);
+        assert_eq!(app.authority.current_version().expect("version"), 0);
     }
 
     #[tokio::test]

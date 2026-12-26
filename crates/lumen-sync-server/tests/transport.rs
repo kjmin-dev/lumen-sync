@@ -2,13 +2,14 @@
 
 mod common;
 
+use std::io::Read as _;
 use std::time::Duration;
 
 use common::{
     Received, TOKEN, assert_silent, mutation, post_frame, raw_http, read_reply, recv, recv_any,
-    recv_close, send, start, subscribe, try_ws_connect, ws_connect,
+    recv_close, send, start, start_with, subscribe, try_ws_connect, ws_connect,
 };
-use lumen_sync_core::{Hlc, MutationEnvelope, PresenceState, SyncFrame};
+use lumen_sync_core::{Hlc, MutationEnvelope, PresenceState, SqliteAuthorityEngine, SyncFrame};
 use lumen_sync_server::ServerConfig;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
@@ -103,7 +104,7 @@ async fn http_rejects_unauthorized_foreign_oversized_and_slow_requests() {
         allowed.header("access-control-allow-origin"),
         Some("https://app.example")
     );
-    assert_eq!(allowed.header("vary"), Some("Origin"));
+    assert!(allowed.head.to_ascii_lowercase().contains("vary: origin"));
 
     let preflight = raw_http(
         addr,
@@ -320,6 +321,61 @@ async fn websocket_pages_catch_up_and_retires_only_on_the_last_page() {
     };
     assert_eq!((receipt.applied_count, receipt.deduplicated_count), (0, 5));
     assert_silent(&mut ws, Duration::from_millis(100)).await;
+}
+
+#[tokio::test]
+async fn large_replies_are_compressed_for_callers_that_accept_it() {
+    let server = start(ServerConfig::default()).await;
+    let pushed = post_frame(server.addr, &push("w", 1..=100), "").await;
+    assert_eq!(
+        pushed.header("content-encoding"),
+        None,
+        "small replies are not"
+    );
+
+    let pull = subscribe("r", 0);
+    let plain = post_frame(server.addr, &pull, "").await;
+    assert_eq!(plain.header("content-encoding"), None);
+    let zipped = post_frame(server.addr, &pull, "Accept-Encoding: gzip, br\r\n").await;
+    assert_eq!(zipped.header("content-encoding"), Some("gzip"));
+    assert_eq!(zipped.header("vary"), Some("Accept-Encoding"));
+    assert!(zipped.body.len() * 4 < plain.body.len());
+    let mut body = Vec::new();
+    flate2::read::GzDecoder::new(&zipped.body[..])
+        .read_to_end(&mut body)
+        .expect("gzip");
+    let unzipped = SyncFrame::decode(&body).expect("frame");
+    assert_eq!(delta_rows(&unzipped), delta_rows(&plain.frame()));
+}
+
+/// One slow commit must not hold up every session that only reads.
+#[tokio::test]
+async fn pulls_do_not_wait_for_a_push() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("a.db");
+    let engine = SqliteAuthorityEngine::open(&path, 1, 60_000).expect("engine");
+    let server = start_with(engine, ServerConfig::default()).await;
+    let addr = server.addr;
+    post_frame(addr, &push("w", 1..=1), "").await;
+
+    // Another process holds the write lock, so the next push has to wait.
+    let other = rusqlite::Connection::open(&path).expect("open");
+    other.execute_batch("BEGIN IMMEDIATE").expect("lock");
+    let waiting = tokio::spawn(async move { post_frame(addr, &push("w", 2..=2), "").await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let pulls = (0..32).map(|i| {
+        tokio::spawn(async move { post_frame(addr, &subscribe(&format!("r{i}"), 0), "").await })
+    });
+    for pull in pulls.collect::<Vec<_>>() {
+        let page = pull.await.expect("task").frame();
+        assert_eq!(delta_rows(&page).2, ["w-r1"]);
+    }
+    assert!(!waiting.is_finished());
+
+    other.execute_batch("COMMIT").expect("unlock");
+    assert_eq!(waiting.await.expect("task").status, 200);
+    let page = post_frame(addr, &subscribe("r", 0), "").await.frame();
+    assert_eq!(delta_rows(&page).2, ["w-r1", "w-r2"]);
 }
 
 #[tokio::test]
@@ -590,10 +646,7 @@ async fn replicas_learn_the_authority_identity_and_compaction_horizon() {
         panic!("expected error");
     };
     assert_eq!(code, "authority_mismatch");
-    assert_eq!(
-        server.app.authority().current_version().await.expect("v"),
-        0
-    );
+    assert_eq!(server.app.authority().current_version().expect("v"), 0);
 
     send(
         &mut ws,
@@ -611,7 +664,7 @@ async fn replicas_learn_the_authority_identity_and_compaction_horizon() {
     assert!(matches!(recv(&mut ws).await, SyncFrame::PushAck { .. }));
     assert_eq!(
         page_identity(&recv(&mut ws).await),
-        (id.clone(), 0, vec!["b".into(), "a".into()])
+        (id.clone(), 0, vec!["b".into()])
     );
 
     // Purge the tombstone of `a` (version 3); fresh replicas no longer see it.

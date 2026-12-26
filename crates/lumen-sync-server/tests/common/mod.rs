@@ -28,6 +28,10 @@ pub struct Server {
 
 pub async fn start(config: ServerConfig) -> Server {
     let engine = SqliteAuthorityEngine::open_in_memory(1, 60_000).expect("engine");
+    start_with(engine, config).await
+}
+
+pub async fn start_with(engine: SqliteAuthorityEngine, config: ServerConfig) -> Server {
     let app = App::new(engine, config).expect("app");
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
