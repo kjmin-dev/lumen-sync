@@ -15,9 +15,15 @@
     "lint": "oxlint --deny-warnings --report-unused-disable-directives-severity=error",
     "fmt": "oxfmt",
     "fmt:check": "oxfmt --check",
-    "dev:console": "pnpm --filter @lumen-sync/console dev"
+    "dev:console": "pnpm --filter @lumen-sync/console dev",
+    "changeset": "changeset",
+    "version-packages": "changeset version && node scripts/release.mjs sync-cargo && pnpm install --lockfile-only && oxfmt",
+    "release:check": "node scripts/release.mjs check",
+    "release:plan": "node scripts/release.mjs plan",
+    "release:publish": "node scripts/release.mjs publish"
   },
   "devDependencies": {
+    "@changesets/cli": "^3.2.0",
     "@types/node": "catalog:",
     "oxfmt": "0.78.0",
     "oxlint": "1.93.0",

@@ -27,7 +27,21 @@
 | `packages/svelte`          | Svelte 5, TypeScript 7.1                           | `@lumen-sync/svelte`: 같은 API를 `{ current }` 값으로 제공                                         |
 | `apps/console`             | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core` | 분할 화면 네트워크 파티션 · 리베이스 시뮬레이션 콘솔                                               |
 
+## 설치
+
+아직 알파 단계라 버전 사이에 API, 통신 형식, 저장 스키마가 바뀔 수 있습니다.
+
+```sh
+npm install @lumen-sync/core @lumen-sync/react # 또는 solid, svelte, vue
+npm install @lumen-sync/opfs                   # 브라우저에 replica 저장
+npm install @lumen-sync/edge                   # Cloudflare Workers용 authority
+```
+
+`lumen-sync-server` 실행 파일은 [릴리스 페이지](https://github.com/kjmin-dev/lumen-sync/releases)에서 받을 수 있습니다. Rust 크레이트는 crates.io에 없으므로 git 의존성으로 사용합니다.
+
 ## 시작하기
+
+이 저장소에서 개발하려면:
 
 ```sh
 mise trust

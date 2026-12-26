@@ -27,7 +27,21 @@ Lumen Sync gives web and native clients instant optimistic writes, offline mutat
 | `packages/svelte`          | Svelte 5, TypeScript 7.1                           | `@lumen-sync/svelte`: the same API as `{ current }` values (`provideSyncEngine`)                                  |
 | `apps/console`             | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core` | Split-screen chaos playground demonstrating network partition, concurrent offline edits, and authoritative rebase |
 
+## Install
+
+The packages are in alpha: APIs, the wire protocol, and storage schemas may still change between versions.
+
+```sh
+npm install @lumen-sync/core @lumen-sync/react # or solid, svelte, vue
+npm install @lumen-sync/opfs                   # keeps the replica in the browser
+npm install @lumen-sync/edge                   # an authority on Cloudflare Workers
+```
+
+Binaries of `lumen-sync-server` are on the [releases page](https://github.com/kjmin-dev/lumen-sync/releases). The Rust crates are not on crates.io; depend on them through git.
+
 ## Quickstart
+
+To work in this repository:
 
 ```sh
 mise trust

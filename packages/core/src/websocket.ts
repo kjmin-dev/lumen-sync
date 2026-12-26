@@ -30,7 +30,7 @@ export interface WebSocketEvents {
 
 /** The part of the WHATWG `WebSocket` the client uses (browsers, Node 22+, Deno, Bun). */
 export interface WebSocketLike {
-  binaryType: BinaryType;
+  binaryType: 'blob' | 'arraybuffer';
   readonly readyState: number;
   addEventListener<K extends keyof WebSocketEvents>(
     type: K,

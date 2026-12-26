@@ -1,10 +1,29 @@
 {
   "name": "@lumen-sync/edge",
-  "version": "0.1.0",
+  "version": "0.1.0-alpha.0",
   "description": "Cloudflare Durable Object SQLite and D1 authority host for Lumen Sync with hibernation-safe WebSocket presence.",
+  "keywords": [
+    "cloudflare",
+    "cloudflare-workers",
+    "d1",
+    "durable-objects",
+    "local-first",
+    "offline-first",
+    "sync",
+    "sync-engine"
+  ],
+  "homepage": "https://github.com/kjmin-dev/lumen-sync/tree/main/packages/edge#readme",
+  "bugs": "https://github.com/kjmin-dev/lumen-sync/issues",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kjmin-dev/lumen-sync.git",
+    "directory": "packages/edge"
+  },
   "files": [
-    "dist"
+    "dist",
+    "src",
+    "CHANGELOG.md"
   ],
   "type": "module",
   "main": "./dist/index.js",
@@ -17,7 +36,11 @@
     "./worker": {
       "types": "./dist/entrypoint.d.ts",
       "default": "./dist/entrypoint.js"
-    }
+    },
+    "./package.json": "./package.json"
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "scripts": {
     "build": "tsrs -p tsconfig.build.json",
@@ -34,5 +57,8 @@
     "tsrs": "catalog:",
     "typescript": "catalog:",
     "vitest": "catalog:"
+  },
+  "peerDependencies": {
+    "@cloudflare/workers-types": "^5.0.0"
   }
 }
