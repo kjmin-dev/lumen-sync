@@ -1,6 +1,6 @@
 {
   "name": "@lumen-sync/solid",
-  "version": "0.1.0-alpha.0",
+  "version": "0.1.0-alpha.1",
   "description": "Solid 2 primitives for Lumen Sync optimistic queries, mutators, and presence.",
   "keywords": [
     "local-first",

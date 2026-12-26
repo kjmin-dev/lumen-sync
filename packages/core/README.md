@@ -36,6 +36,8 @@ lumen-sync-server --db lumen-sync.db --listen 127.0.0.1:4480 --cors-origin http:
 
 Get `lumen-sync-server` from the [releases](https://github.com/kjmin-dev/lumen-sync/releases), or build it with Rust 1.100 or later: `cargo install --git https://github.com/kjmin-dev/lumen-sync lumen-sync-server`. To run on Cloudflare instead, see [`@lumen-sync/edge`](https://github.com/kjmin-dev/lumen-sync/tree/main/packages/edge#readme).
 
+macOS blocks downloaded binaries that Apple has not notarized, and these are not. After checking the file against `SHA256SUMS`, unblock it with `xattr -d com.apple.quarantine lumen-sync-server`.
+
 ## Related packages
 
 - Bindings: [`@lumen-sync/react`](https://github.com/kjmin-dev/lumen-sync/tree/main/packages/react#readme), [`solid`](https://github.com/kjmin-dev/lumen-sync/tree/main/packages/solid#readme), [`svelte`](https://github.com/kjmin-dev/lumen-sync/tree/main/packages/svelte#readme), [`vue`](https://github.com/kjmin-dev/lumen-sync/tree/main/packages/vue#readme)

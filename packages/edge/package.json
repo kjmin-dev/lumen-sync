@@ -1,6 +1,6 @@
 {
   "name": "@lumen-sync/edge",
-  "version": "0.1.0-alpha.0",
+  "version": "0.1.0-alpha.1",
   "description": "Cloudflare Durable Object SQLite and D1 authority host for Lumen Sync with hibernation-safe WebSocket presence.",
   "keywords": [
     "cloudflare",
