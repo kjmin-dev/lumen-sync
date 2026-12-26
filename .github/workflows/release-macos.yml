@@ -1,0 +1,44 @@
+name: Release for macOS
+
+# Adds the macOS server to an existing release. The Release workflow starts this on the new tag.
+# If no runner was free, run it again: gh workflow run release-macos.yml --ref v<version>
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: release-macos-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  MISE_AUTO_INSTALL: 'false'
+
+jobs:
+  server:
+    name: Server for aarch64-apple-darwin
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: macos-latest
+    permissions:
+      contents: write # the release's files
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: version
+        run: echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+      - id: build
+        uses: ./.github/actions/build-server
+        with:
+          version: ${{ steps.version.outputs.version }}
+          target: aarch64-apple-darwin
+      - env:
+          ARCHIVE: ${{ steps.build.outputs.archive }}
+        run: |
+          gh release download "$TAG" --pattern SHA256SUMS --output published
+          # Running this again replaces the line of the earlier build.
+          { grep -vF "$ARCHIVE" published || true; shasum -a 256 "$ARCHIVE"; } > SHA256SUMS
+          cat SHA256SUMS
+          gh release upload "$TAG" "$ARCHIVE" SHA256SUMS --clobber

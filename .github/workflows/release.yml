@@ -70,23 +70,18 @@ jobs:
           # The oldest supported Ubuntu, for a binary that also runs on older distributions.
           - { target: x86_64-unknown-linux-gnu, runner: ubuntu-22.04 }
           - { target: aarch64-unknown-linux-gnu, runner: ubuntu-22.04-arm }
-          - { target: aarch64-apple-darwin, runner: macos-latest }
     runs-on: ${{ matrix.runner }}
-    env:
-      ARCHIVE: lumen-sync-server-v${{ needs.plan.outputs.version }}-${{ matrix.target }}.tar.gz
     steps:
       - uses: actions/checkout@v7
-      - uses: jdx/mise-action@v5
+      - id: build
+        uses: ./.github/actions/build-server
         with:
-          install_args: rust
-          cache: false
-      - run: cargo build --release --locked -p lumen-sync-server
-      - run: target/release/lumen-sync-server --version
-      - run: tar -czf "$ARCHIVE" LICENSE -C target/release lumen-sync-server
+          version: ${{ needs.plan.outputs.version }}
+          target: ${{ matrix.target }}
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.target }}
-          path: ${{ env.ARCHIVE }}
+          path: ${{ steps.build.outputs.archive }}
           if-no-files-found: error
 
   github:
@@ -99,6 +94,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: write # starts release-macos.yml
     env:
       GH_TOKEN: ${{ github.token }}
       VERSION: ${{ needs.plan.outputs.version }}
@@ -120,3 +116,5 @@ jobs:
           if [[ "$VERSION" == *-* ]]; then flags+=(--prerelease); fi
           gh release create "v$VERSION" archives/* --target "$GITHUB_SHA" \
             --title "v$VERSION" --notes-file notes.md "${flags[@]}"
+      # Runners for macOS can take long to get, or never come. The release does not wait for them.
+      - run: gh workflow run release-macos.yml --ref "v$VERSION"
