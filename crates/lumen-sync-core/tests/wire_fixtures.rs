@@ -7,8 +7,8 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use lumen_sync_core::{
-    Condition, DeltaRecord, Hlc, MutationEnvelope, Op, PresenceState, PushReceipt, Rejection,
-    Shape, SyncFrame, TableShape,
+    AuthorityClock, Condition, DeltaRecord, Hlc, MutationEnvelope, Op, PresenceState, PushReceipt,
+    Rejection, Shape, SyncFrame, TableShape,
 };
 use serde_json::json;
 
@@ -123,6 +123,10 @@ fn fixtures() -> Vec<(&'static str, SyncFrame)> {
                 authority_id: "5f0c2a9e41d84b7c9a1e3d6b8f2c4e10".to_owned(),
                 compacted_through: 4,
                 view_id: "8c5d1f0e2b7a9634".to_owned(),
+                clock: AuthorityClock {
+                    now_ms: 1_764_590_000_200,
+                    max_drift_ms: 60_000,
+                },
             },
         ),
         (

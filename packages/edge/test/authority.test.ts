@@ -180,6 +180,22 @@ describe('SqliteAuthority (DO SQLite semantics)', () => {
     expect(auth.pull('c1', 0, 10).records.map((r) => r.data)).toEqual([{ a: 'ok' }]);
   });
 
+  it('ends a page early once it holds enough bytes', () => {
+    const { storage } = createNodeSqlStorage();
+    const auth = new SqliteAuthority(storage, { maxPullBytes: 1_000 });
+    const push = [300, 300, 300, 5_000, 10, 10].map((size, i) =>
+      mutation('c1', i + 1, `r${i + 1}`, hlc(NOW), { v: 'x'.repeat(size) }),
+    );
+    auth.applyPush('c1', push, null, NOW);
+    const collect = (since: number): number[] => {
+      const page = auth.pull('c1', since, 100);
+      const rest = page.hasMore === true ? collect(page.serverVersion) : [];
+      return [page.records.length, ...rest];
+    };
+    // A row larger than a page still gets one of its own.
+    expect(collect(0)).toEqual([2, 1, 1, 2]);
+  });
+
   it('is not blocked by a client whose clock has a full counter at the drift bound', () => {
     const { storage } = createNodeSqlStorage();
     const auth = new SqliteAuthority(storage, { maxDriftMs: 5_000 });

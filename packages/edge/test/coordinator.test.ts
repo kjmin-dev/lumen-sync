@@ -338,6 +338,47 @@ describe('EdgeSyncCoordinator on Miniflare (workerd)', () => {
     wsB.close(1000, 'done');
   });
 
+  it('sends one partial page per request, and streams commits once caught up', async () => {
+    const writer = new SyncEngine(`pages-${Date.now()}`, 31);
+    for (let i = 0; i < 120; i += 1) writer.mutate('pages', `p${i}`, { i });
+    const http = new HttpSyncTransport(open.url);
+    await syncOnce(writer, http);
+
+    const ws = await openWs(wsUrlOf(open.url));
+    const clientId = `pages-reader-${Date.now()}`;
+    const request = async (sinceVersion: number) => {
+      ws.send(encodeFrame({ kind: 'pullRequest', clientId, sinceVersion, shape: null }));
+      const frame = await nextFrame(ws);
+      if (frame.kind !== 'pullDelta') throw new Error(`expected a page, got ${frame.kind}`);
+      return frame;
+    };
+    const first = await request(0);
+    expect(first).toMatchObject({ hasMore: true, clock: { maxDriftMs: 60_000 } });
+    expect(Math.abs(first.clock.nowMs - Date.now())).toBeLessThan(30_000);
+
+    // Neither a commit nor another frame moves the session on before the next request.
+    writer.mutate('pages', 'late', { i: -1 });
+    await syncOnce(writer, http);
+    ws.send(encodeFrame({ kind: 'ping', sentAtMs: 5 }));
+    expect(await nextFrame(ws)).toEqual({ kind: 'pong', sentAtMs: 5 });
+
+    const catchUp = async (since: number, ids: string[]): Promise<string[]> => {
+      const page = await request(since);
+      const all = [...ids, ...page.records.map((r) => r.rowId)];
+      return page.hasMore ? catchUp(page.serverVersion, all) : all;
+    };
+    const rows = await catchUp(first.serverVersion, []);
+    expect(rows).toContain('late');
+    writer.mutate('pages', 'live', { i: -2 });
+    await syncOnce(writer, http);
+    expect(await nextFrame(ws)).toMatchObject({
+      kind: 'pullDelta',
+      hasMore: false,
+      records: [{ rowId: 'live' }],
+    });
+    ws.close(1000, 'done');
+  });
+
   it('keeps every shape within the 8 KiB limit through a session, however it serializes', async () => {
     // 2,000 fractions are 8 KiB of JSON, but 18 KiB as a structured clone of the array.
     const shapes = [0.5, '한'.repeat(4), 1].map((value) => {
@@ -422,7 +463,7 @@ describe('Hibernation-safe attachment recovery', () => {
           const rows = trimmed.startsWith('SELECT')
             ? (stmt.all(...params) as unknown as T[])
             : (stmt.run(...params), []);
-          return { toArray: () => rows };
+          return { toArray: () => rows, [Symbol.iterator]: () => rows[Symbol.iterator]() };
         },
       },
       transactionSync<T>(fn: () => T): T {

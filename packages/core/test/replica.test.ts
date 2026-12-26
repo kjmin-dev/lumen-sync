@@ -138,6 +138,79 @@ describe('SyncEngine replica state', () => {
     expect(engine.rebase({ ...bundle, serverVersion: 10, compactedThrough: 8 })).toBe('applied');
   });
 
+  it('does not take a late answer to an older request for the rebuilt base', async () => {
+    const authority = new FakeAuthority('auth-1');
+    const writer = new SyncEngine('writer', 9);
+    for (let i = 0; i < 5; i += 1) writer.mutate('t', `r${i}`, { i });
+    await syncOnce(writer, authority);
+
+    // Two rounds of one replica overlap after a compaction. Both ask from its old version, and
+    // the second answer arrives while the first has already started over from 0.
+    const engine = new SyncEngine('c1', 1);
+    await syncOnce(engine, authority);
+    writer.mutate('t', 'gone', { i: 5 });
+    writer.mutate('t', 'gone', null);
+    await syncOnce(writer, authority);
+    authority.compact(authority.tick + 1);
+    expect(authority.compactedThrough).toBe(7);
+    const delays = [30, 5, 60];
+    const slow: SyncTransport = {
+      push: () => Promise.reject(new Error('must not push')),
+      pull: async (clientId, since) => {
+        const page = await authority.pull(clientId, since);
+        const delay = delays.shift() ?? 0;
+        await new Promise((resolve) => {
+          setTimeout(resolve, delay);
+        });
+        return page;
+      },
+    };
+    await Promise.all([syncOnce(engine, slow), syncOnce(engine, slow)]);
+    expect(engine.queryTable('t')).toEqual(authority.view('t'));
+    expect(engine.queryTable('t')).toHaveLength(5);
+    expect(engine.getStatus()).toMatchObject({ resyncing: null, serverVersion: 7 });
+  });
+
+  it('calls a page stale only when rows are missing before it', () => {
+    const engine = new SyncEngine('c1', 1);
+    const bundle = { lastMutationId: 0, records: [], authorityId: 'auth-1' };
+    expect(engine.rebase({ ...bundle, serverVersion: 4, sinceVersion: 0 })).toBe('applied');
+    expect(engine.rebase({ ...bundle, serverVersion: 6, sinceVersion: 2 })).toBe('applied');
+    expect(engine.rebase({ ...bundle, serverVersion: 9, sinceVersion: 7 })).toBe('stale');
+    expect(engine.getStatus().serverVersion).toBe(6);
+  });
+
+  it('restamps a fast clock’s queue in order, and saves it before pushing', async () => {
+    const HOUR = 3_600_000;
+    const store = new MemoryReplicaStore();
+    const replica = await PersistedReplica.open(store, { nodeId: 5 });
+    const { engine } = replica;
+    for (let i = 0; i < 3; i += 1) engine.mutate('t', 'a', { i }, 10_000 + HOUR + i);
+    await replica.flush();
+    const clock = { nowMs: 10_000, maxDriftMs: 60_000 };
+    engine.rebase({ serverVersion: 1, lastMutationId: 0, records: [], clock }, 10_000 + HOUR);
+    expect(engine.clockSkewMs).toBe(HOUR);
+    const restamped = [1, 2, 3].map((logical) => ({ wallMs: 70_000, logical, nodeId: 5 }));
+    expect(engine.pendingMutations().map((m) => m.hlc)).toEqual(restamped);
+    expect(engine.pushableMutations()).toEqual([]);
+    await replica.flush();
+    expect(engine.pushableMutations()).toHaveLength(3);
+    expect(store.peek()?.pending.map((m) => m.hlc)).toEqual(restamped);
+
+    // Later writes follow the authority's time, behind the restamped ones.
+    expect(engine.mutate('t', 'a', { i: 3 }, 10_005 + HOUR).hlc).toMatchObject({
+      wallMs: 70_000,
+      logical: 4,
+    });
+    expect(engine.mutate('t', 'a', { i: 4 }, 90_000 + HOUR).hlc).toMatchObject({
+      wallMs: 90_000,
+      logical: 0,
+    });
+    // What the authority tolerates, network delay included, is left alone.
+    engine.rebase({ serverVersion: 1, lastMutationId: 0, records: [], clock }, 40_000);
+    expect(engine.clockSkewMs).toBe(0);
+  });
+
   it('never downgrades an authority resync and keeps pushes stopped until it completes', () => {
     const engine = new SyncEngine('c1', 1);
     engine.mutate('t', 'a', { v: 1 });

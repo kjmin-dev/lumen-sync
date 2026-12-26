@@ -14,8 +14,8 @@ use lumen_sync_core::{
     Decision, DeltaRecord, Hlc, Policy, Principal, SqliteAuthorityEngine, Write,
 };
 use lumen_sync_gpui::{
-    Condition, ConnectionState, Endpoint, Fields, Op, Presence, PullPage, Query, Rejected, Shape,
-    SyncEngine, SyncStore, TableShape,
+    AuthorityClock, Condition, ConnectionState, Endpoint, Fields, Op, Presence, PullPage, Query,
+    Rejected, Shape, SyncEngine, SyncStore, TableShape,
 };
 use lumen_sync_server::{App, ServerConfig, serve};
 use serde_json::{Value, json};
@@ -122,6 +122,10 @@ fn an_unchanged_query_renders_zero_more_times_across_unrelated_writes(cx: &mut T
         authority_id: "authority".to_owned(),
         compacted_through: 0,
         view_id: String::new(),
+        clock: AuthorityClock {
+            now_ms: 0,
+            max_drift_ms: u64::MAX,
+        },
     };
     store.update(cx, |store, cx| {
         store.rebase(page, cx).expect("rebase");

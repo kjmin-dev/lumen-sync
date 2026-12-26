@@ -117,6 +117,7 @@ impl Authority {
                 since_version,
                 shape.as_deref(),
                 page_size,
+                now_ms(),
             )
         })
         .await

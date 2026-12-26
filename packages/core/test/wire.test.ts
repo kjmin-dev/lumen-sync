@@ -88,6 +88,7 @@ const FIXTURES: Readonly<Record<string, SyncFrame>> = {
     authorityId: '5f0c2a9e41d84b7c9a1e3d6b8f2c4e10',
     compactedThrough: 4,
     viewId: '8c5d1f0e2b7a9634',
+    clock: { nowMs: 1_764_590_000_200, maxDriftMs: 60_000 },
   },
   presence: {
     kind: 'presence',
@@ -167,6 +168,13 @@ describe('LS frame codec parity with lumen_sync_core::SyncFrame', () => {
         'missing viewId',
         frameWith(
           '{"kind":"pullDelta","serverVersion":1,"lastMutationId":0,"records":[],"hasMore":false,"authorityId":"a","compactedThrough":0}',
+          4,
+        ),
+      ],
+      [
+        'missing clock',
+        frameWith(
+          '{"kind":"pullDelta","serverVersion":1,"lastMutationId":0,"records":[],"hasMore":false,"authorityId":"a","compactedThrough":0,"viewId":""}',
           4,
         ),
       ],

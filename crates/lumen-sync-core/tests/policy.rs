@@ -87,7 +87,7 @@ impl Fixture {
 
     fn pull(&self, subject: &str, since: u64, shape: Option<&Shape>) -> PullPage {
         self.engine
-            .pull_as(&Principal::new(subject), subject, since, shape, 100)
+            .pull_as(&Principal::new(subject), subject, since, shape, 100, NOW)
             .expect("pull")
     }
 }
@@ -204,7 +204,7 @@ fn a_client_id_belongs_to_the_first_identity_that_pushes_for_it() {
             .engine
             .apply_push_as(&intruder, "alice", &batch, NOW + 1_000);
         assert!(matches!(push, Err(SyncError::ClientForbidden { .. })));
-        let pull = f.engine.pull_as(&intruder, "alice", 0, None, 10);
+        let pull = f.engine.pull_as(&intruder, "alice", 0, None, 10, NOW);
         assert!(matches!(pull, Err(SyncError::ClientForbidden { .. })));
     }
 
@@ -314,7 +314,14 @@ fn a_page_with_only_hidden_rows_still_advances_the_cursor() {
     loop {
         let page = f
             .engine
-            .pull_as(&Principal::anonymous(), "r", since, Some(&only_last), 2)
+            .pull_as(
+                &Principal::anonymous(),
+                "r",
+                since,
+                Some(&only_last),
+                2,
+                NOW,
+            )
             .expect("pull");
         assert!(page.server_version > since || !page.has_more);
         since = page.server_version;
@@ -348,7 +355,7 @@ fn the_view_id_changes_with_whatever_changes_the_selection() {
         let engine = memory().with_policy(Arc::new(Teams(revision)));
         let member = Principal::new("alice").with_claim("teams", teams);
         engine
-            .pull_as(&member, "alice", 0, shape, 10)
+            .pull_as(&member, "alice", 0, shape, 10, NOW)
             .expect("pull")
             .view_id
     };
@@ -367,7 +374,7 @@ fn the_view_id_changes_with_whatever_changes_the_selection() {
         view("1", json!(["a", "b"]), Some(&open)),
     ]);
     assert_eq!(ids.len(), 5);
-    assert_eq!(memory().pull("c", 0, 10).expect("pull").view_id, "");
+    assert_eq!(memory().pull("c", 0, 10, NOW).expect("pull").view_id, "");
 }
 
 #[test]
@@ -375,7 +382,7 @@ fn invalid_shapes_are_refused() {
     let engine = memory();
     let code = |shape: &Shape| {
         engine
-            .pull_as(&Principal::anonymous(), "c", 0, Some(shape), 10)
+            .pull_as(&Principal::anonymous(), "c", 0, Some(shape), 10, NOW)
             .expect_err("invalid")
             .code()
     };

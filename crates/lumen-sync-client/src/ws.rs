@@ -13,6 +13,7 @@ use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at, sleep, tim
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, SEC_WEBSOCKET_PROTOCOL};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::{
     Connector as TlsConnector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
@@ -24,6 +25,7 @@ const WS_PROTOCOL: &str = "lumen-sync.v1";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -286,8 +288,11 @@ async fn handshake(endpoint: &Endpoint) -> Result<Socket, WsError> {
         headers.insert(AUTHORIZATION, value);
     }
     let tls = tls_connector(request.uri().scheme_str())?;
+    // The authority decides how large a page is, so a frame may be as large as a message. The
+    // default would end every session at a page above 16 MiB.
+    let config = WebSocketConfig::default().max_frame_size(Some(MAX_MESSAGE_BYTES));
     // Nagle off: single writes are small and should reach peers right away.
-    let (socket, _) = connect_async_tls_with_config(request, None, true, tls).await?;
+    let (socket, _) = connect_async_tls_with_config(request, Some(config), true, tls).await?;
     Ok(socket)
 }
 

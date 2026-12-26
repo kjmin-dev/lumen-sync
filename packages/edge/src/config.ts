@@ -33,6 +33,8 @@ export interface EdgeConfig {
   readonly maxDriftMs: number;
   readonly maxBodyBytes: number;
   readonly maxPullRecords: number;
+  /** Bytes of row data after which a page ends early. One row always fits. */
+  readonly maxPullBytes: number;
   readonly maxRoomsPerSession: number;
   readonly maxConnections: number;
   readonly corsOrigins: readonly string[];
@@ -47,6 +49,7 @@ export const DEFAULT_EDGE_CONFIG: EdgeConfig = {
   maxDriftMs: 60_000,
   maxBodyBytes: 4 * 1024 * 1024,
   maxPullRecords: 1_000,
+  maxPullBytes: 1024 * 1024,
   maxRoomsPerSession: 16,
   maxConnections: 1_024,
   corsOrigins: [],
@@ -64,6 +67,7 @@ export interface EdgeEnv {
   readonly LUMEN_SYNC_CORS_ORIGINS?: string;
   readonly LUMEN_SYNC_MAX_BODY_BYTES?: string;
   readonly LUMEN_SYNC_MAX_PULL_RECORDS?: string;
+  readonly LUMEN_SYNC_MAX_PULL_BYTES?: string;
   readonly LUMEN_SYNC_MAX_PUSH_MUTATIONS?: string;
   readonly LUMEN_SYNC_MAX_DRIFT_MS?: string;
   readonly LUMEN_SYNC_MAX_ROOMS_PER_SESSION?: string;
@@ -101,6 +105,9 @@ export function validateConfig(config: EdgeConfig): void {
   }
   if (!Number.isSafeInteger(config.maxPullRecords) || config.maxPullRecords < 1) {
     throw new RangeError('maxPullRecords must be positive');
+  }
+  if (!Number.isSafeInteger(config.maxPullBytes) || config.maxPullBytes < 1) {
+    throw new RangeError('maxPullBytes must be positive');
   }
   if (!Number.isSafeInteger(config.maxConnections) || config.maxConnections < 1) {
     throw new RangeError('maxConnections must be positive');
@@ -171,6 +178,10 @@ export function resolveConfig(env?: EdgeEnv, overrides?: Partial<EdgeConfig>): E
       overrides?.maxPullRecords ??
       parseNonNegInt(env?.LUMEN_SYNC_MAX_PULL_RECORDS, 'LUMEN_SYNC_MAX_PULL_RECORDS') ??
       DEFAULT_EDGE_CONFIG.maxPullRecords,
+    maxPullBytes:
+      overrides?.maxPullBytes ??
+      parseNonNegInt(env?.LUMEN_SYNC_MAX_PULL_BYTES, 'LUMEN_SYNC_MAX_PULL_BYTES') ??
+      DEFAULT_EDGE_CONFIG.maxPullBytes,
     maxRoomsPerSession:
       overrides?.maxRoomsPerSession ??
       parseNonNegInt(env?.LUMEN_SYNC_MAX_ROOMS_PER_SESSION, 'LUMEN_SYNC_MAX_ROOMS_PER_SESSION') ??

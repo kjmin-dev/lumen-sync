@@ -114,6 +114,7 @@ export class HttpSyncTransport implements SyncTransport {
       authorityId: reply.authorityId,
       compactedThrough: reply.compactedThrough,
       viewId: reply.viewId,
+      clock: reply.clock,
     };
   }
 
@@ -191,6 +192,7 @@ interface Round {
   receipt: PushReceipt | null;
   pages: number;
   resyncs: number;
+  clockCorrected: boolean;
 }
 
 function countResync(round: Round): void {
@@ -227,7 +229,10 @@ function rejectionCode(error: unknown): string | null {
   return typeof error.code === 'string' ? error.code : null;
 }
 
-/** Pulls pages from `pullCursor()` until a complete page, restarting from 0 on `resync`. */
+/**
+ * Pulls pages from `pullCursor()` until a complete page, restarting from 0 on `resync`. Rounds of
+ * one engine may overlap: a page that another round's resync made stale is requested again.
+ */
 async function pullAllPages(round: Round): Promise<PullBundle> {
   const { engine } = round;
   const since = engine.pullCursor();
@@ -236,10 +241,9 @@ async function pullAllPages(round: Round): Promise<PullBundle> {
   round.pages += 1;
   // `setShape` ran meanwhile: the page answers the old shape.
   if (engine.subscriptionEpoch !== subscriptionEpoch) return pullAllPages(round);
-  if (engine.rebase(bundle, round.now()) === 'resync') {
-    countResync(round);
-    return pullAllPages(round);
-  }
+  const outcome = engine.rebase({ ...bundle, sinceVersion: since }, round.now());
+  if (outcome === 'resync') countResync(round);
+  if (outcome !== 'applied') return pullAllPages(round);
   if (bundle.hasMore !== true) return bundle;
   if (bundle.serverVersion <= since) {
     throw new SyncHttpError(200, 'stalled_pull', `partial page did not advance past ${since}`);
@@ -265,6 +269,12 @@ async function syncRound(round: Round): Promise<PullBundle> {
     return bundle;
   } catch (error: unknown) {
     const code = rejectionCode(error);
+    if (code === 'clock_drift_exceeded' && !round.clockCorrected) {
+      // Only pages carry the authority's time. The next one restamps the queue.
+      round.clockCorrected = true;
+      await pullAllPages(round);
+      return syncRound(round);
+    }
     if (code === 'mutation_gap') {
       // The authority's watermark for this client is behind mutations it acknowledged. If it
       // was restored from an older backup, the pull says so with `version_ahead`.
@@ -310,6 +320,7 @@ export async function syncOnce(
     receipt: null,
     pages: 0,
     resyncs: 0,
+    clockCorrected: false,
   };
   const bundle = await syncRound(round);
   return { receipt: round.receipt, bundle, pages: round.pages, resyncs: round.resyncs };

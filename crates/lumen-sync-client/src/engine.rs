@@ -4,7 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use lumen_sync_core::{DeltaRecord, Hlc, MutationEnvelope, PullPage, PushLimits, Shape, SyncError};
+use lumen_sync_core::{
+    AuthorityClock, DeltaRecord, Hlc, MutationEnvelope, PullPage, PushLimits, Shape, SyncError,
+};
 use serde_json::{Map, Value};
 
 /// Fields of one row. Values are JSON scalars.
@@ -95,6 +97,8 @@ pub struct SyncEngine {
     client_id: Arc<str>,
     limits: PushLimits,
     clock: Hlc,
+    /// How far the host clock runs ahead of the authority, when that is too far to ignore.
+    skew_ms: u64,
     base: Tables,
     projected: Tables,
     pending: Vec<MutationEnvelope>,
@@ -133,6 +137,7 @@ impl SyncEngine {
             client_id,
             limits: PushLimits::default(),
             clock: Hlc::new(0, 0, node_id),
+            skew_ms: 0,
             base: Tables::new(),
             projected: Tables::new(),
             pending: Vec::new(),
@@ -269,7 +274,7 @@ impl SyncEngine {
         patch: Option<Fields>,
         now_ms: u64,
     ) -> Result<MutationEnvelope, SyncError> {
-        let clock = self.clock.tick_local(now_ms);
+        let clock = self.clock.tick_local(now_ms.saturating_sub(self.skew_ms));
         let mutation = MutationEnvelope {
             client_id: self.client_id.to_string(),
             mutation_id: self.next_mutation_id,
@@ -309,8 +314,12 @@ impl SyncEngine {
 
     /// Applies one authoritative page: records newer than the base in ascending version order,
     /// then, on a complete page only, retires mutations up to `last_mutation_id`, and finally
-    /// replays what is still pending. An error leaves the replica unchanged.
+    /// replays what is still pending. An error leaves the base and the queue unchanged.
+    ///
+    /// The page must answer a request made from the current [`pull_cursor`](Self::pull_cursor).
     pub fn rebase(&mut self, page: PullPage, now_ms: u64) -> Result<RebaseOutcome, SyncError> {
+        self.correct_clock(page.clock, now_ms);
+        let now_ms = now_ms.saturating_sub(self.skew_ms);
         if self.resync.is_some() {
             return self.rebase_resync(page, now_ms);
         }
@@ -455,6 +464,38 @@ impl SyncEngine {
         }
         self.reproject(touched);
         Ok(RebaseOutcome::Applied)
+    }
+
+    /// How far this host's clock runs ahead of the authority's, in milliseconds. 0 while the
+    /// difference is small enough for the authority to accept its writes.
+    pub const fn clock_skew_ms(&self) -> u64 {
+        self.skew_ms
+    }
+
+    /// Follows the authority's time when the host clock runs too far ahead, and restamps queued
+    /// mutations that the authority would refuse for it.
+    ///
+    /// They, and the clock, move back to the newest time the authority accepts. Everything it ever
+    /// accepted from this replica is older than that, so the order of writes never changes.
+    fn correct_clock(&mut self, authority: AuthorityClock, now_ms: u64) {
+        let AuthorityClock {
+            now_ms: authority_ms,
+            max_drift_ms,
+        } = authority;
+        // Network delay looks like a fast clock, so what the authority tolerates is left alone.
+        let ahead = now_ms.saturating_sub(authority_ms);
+        self.skew_ms = if ahead > max_drift_ms / 2 { ahead } else { 0 };
+        let ceiling = authority_ms.saturating_add(max_drift_ms);
+        if self.clock.wall_ms <= ceiling {
+            return;
+        }
+        self.clock = Hlc::new(ceiling, 0, self.clock.node_id);
+        for mutation in &mut self.pending {
+            if mutation.hlc.wall_ms >= ceiling {
+                self.clock = self.clock.tick_local(0);
+                mutation.hlc = self.clock.clone();
+            }
+        }
     }
 
     /// Retires pending mutations up to the authority's watermark for this client.
@@ -621,6 +662,10 @@ mod tests {
             authority_id: AUTHORITY.to_owned(),
             compacted_through: 0,
             view_id: String::new(),
+            clock: AuthorityClock {
+                now_ms: 0,
+                max_drift_ms: u64::MAX,
+            },
         }
     }
 
@@ -634,6 +679,48 @@ mod tests {
                 Value::Object(fields)
             })
             .collect()
+    }
+
+    #[test]
+    fn a_fast_clock_is_corrected_and_its_queue_restamped_in_order() {
+        const HOUR: u64 = 3_600_000;
+        let authority_now = 10_000_000;
+        let clock = AuthorityClock {
+            now_ms: authority_now,
+            max_drift_ms: 60_000,
+        };
+        let mut engine = engine();
+        for n in 0..3 {
+            let patch = fields(json!({ "n": n }));
+            engine
+                .mutate("tasks", "a", Some(patch), authority_now + HOUR + n)
+                .expect("mutate");
+        }
+        let answer = PullPage {
+            clock,
+            ..page(1, 0, vec![])
+        };
+        engine
+            .rebase(answer.clone(), authority_now + HOUR)
+            .expect("page");
+        assert_eq!(engine.clock_skew_ms(), HOUR);
+        let ceiling = authority_now + 60_000;
+        let stamps: Vec<_> = engine.pending().iter().map(|m| m.hlc.clone()).collect();
+        assert_eq!(stamps, [1, 2, 3].map(|n| Hlc::new(ceiling, n, 1)));
+
+        // Later writes follow the authority's time, behind the restamped ones.
+        let mut write = |at| {
+            let patch = fields(json!({ "n": 9 }));
+            let mutation = engine.mutate("tasks", "a", Some(patch), at);
+            mutation.expect("mutate").hlc
+        };
+        assert_eq!(write(authority_now + HOUR + 5), Hlc::new(ceiling, 4, 1));
+        let later = authority_now + HOUR + 70_000;
+        assert_eq!(write(later), Hlc::new(authority_now + 70_000, 0, 1));
+
+        // What the authority tolerates, network delay included, is left alone.
+        engine.rebase(answer, authority_now + 30_000).expect("page");
+        assert_eq!(engine.clock_skew_ms(), 0);
     }
 
     #[test]

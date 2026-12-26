@@ -158,6 +158,7 @@ export class EdgeSyncCoordinator extends DurableObject<EdgeEnv> implements SyncT
         nodeId: this.config.nodeId,
         maxDriftMs: this.config.maxDriftMs,
         limits: this.config.limits,
+        maxPullBytes: this.config.maxPullBytes,
         policy: this.policy(),
       });
     }
@@ -425,6 +426,7 @@ export class EdgeSyncCoordinator extends DurableObject<EdgeEnv> implements SyncT
           authorityId: page.authorityId ?? authority.authorityId(),
           compactedThrough: page.compactedThrough ?? 0,
           viewId: page.viewId ?? '',
+          clock: page.clock,
         };
       }
       case 'ping':
@@ -522,45 +524,35 @@ export class EdgeSyncCoordinator extends DurableObject<EdgeEnv> implements SyncT
   }
 
   /**
-   * Streams every `pullDelta` page past `state.cursor` on `ws`. With `force`, at least one page is
-   * sent even if nothing changed (answering an explicit `pullRequest`).
+   * Sends the page past `state.cursor` on `ws`. With `force`, it is sent even if nothing changed
+   * (answering an explicit `pullRequest`).
+   *
+   * After a partial page the session waits for the replica to request the next one. Durable Object
+   * sockets report no backpressure: sending a long catch-up at once would buffer all of it in the
+   * coordinator's 128 MiB, and hold up every other session meanwhile.
    */
   private streamDeltas(ws: WebSocket, state: WsSessionAttachment, force: boolean): void {
     if (state.clientId === null || state.cursor === null) return;
     const authority = this.getAuthority();
-    let since = state.cursor;
-    let first = true;
+    let page: ReturnType<SqliteAuthority['pull']>;
+    try {
+      page = authority.pull(
+        state.clientId,
+        state.cursor,
+        this.config.maxPullRecords,
+        state.shape,
+        state.principal,
+      );
+    } catch (error: unknown) {
+      state.cursor = null;
+      saveAttachment(ws, state);
+      this.reject(ws, toEdgeError(error));
+      return;
+    }
 
-    for (;;) {
-      let page: PullBundle;
-      try {
-        page = authority.pull(
-          state.clientId,
-          since,
-          this.config.maxPullRecords,
-          state.shape,
-          state.principal,
-        );
-      } catch (error: unknown) {
-        state.cursor = null;
-        saveAttachment(ws, state);
-        this.reject(ws, toEdgeError(error));
-        return;
-      }
-
-      const hasMore = page.hasMore ?? false;
-      const news =
-        page.records.length > 0 || hasMore || state.deliveredMark !== page.lastMutationId;
-      if (!(news || (force && first))) {
-        // Nothing visible changed. The next commit need not scan these rows again; the replica
-        // catches up on the version with its next page.
-        if (page.serverVersion !== state.cursor) {
-          state.cursor = page.serverVersion;
-          saveAttachment(ws, state);
-        }
-        return;
-      }
-
+    const hasMore = page.hasMore ?? false;
+    const news = page.records.length > 0 || hasMore || state.deliveredMark !== page.lastMutationId;
+    if (news || force) {
       const frame: SyncFrame = {
         kind: 'pullDelta',
         serverVersion: page.serverVersion,
@@ -570,20 +562,17 @@ export class EdgeSyncCoordinator extends DurableObject<EdgeEnv> implements SyncT
         authorityId: page.authorityId ?? authority.authorityId(),
         compactedThrough: page.compactedThrough ?? 0,
         viewId: page.viewId ?? '',
+        clock: page.clock,
       };
-      if (!safeSend(ws, encodeFrame(frame))) {
-        return;
-      }
-      state.cursor = page.serverVersion;
-      if (!hasMore) {
-        state.deliveredMark = page.lastMutationId;
-        saveAttachment(ws, state);
-        return;
-      }
-      saveAttachment(ws, state);
-      since = page.serverVersion;
-      first = false;
+      if (!safeSend(ws, encodeFrame(frame))) return;
+      if (!hasMore) state.deliveredMark = page.lastMutationId;
+    } else if (page.serverVersion === state.cursor) {
+      return;
     }
+    // When nothing visible changed, the next commit need not scan these rows again; the replica
+    // catches up on the version with its next page.
+    state.cursor = hasMore ? null : page.serverVersion;
+    saveAttachment(ws, state);
   }
 
   private broadcastDeltas(exclude: WebSocket | null): void {

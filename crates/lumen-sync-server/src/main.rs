@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::Parser;
-use lumen_sync_core::{PushLimits, SqliteAuthorityEngine};
+use lumen_sync_core::{DEFAULT_PAGE_BYTES, PushLimits, SqliteAuthorityEngine};
 use lumen_sync_server::{App, ServerConfig, serve};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -42,6 +42,9 @@ struct Args {
     /// Records per pullDelta page.
     #[arg(long, default_value_t = 1_000)]
     max_pull_records: usize,
+    /// Bytes of row data after which a pullDelta page ends early. One row always fits.
+    #[arg(long, default_value_t = DEFAULT_PAGE_BYTES)]
+    max_pull_bytes: usize,
     /// Concurrent connections, WebSocket sessions included.
     #[arg(long, default_value_t = 1_024)]
     max_connections: usize,
@@ -137,7 +140,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         SqliteAuthorityEngine::open(&args.db, 1, args.max_drift_ms)?
     }
-    .with_limits(args.limits());
+    .with_limits(args.limits())
+    .with_page_bytes(args.max_pull_bytes);
     if args.rotate_authority_id {
         let previous = engine.authority_id().to_owned();
         let rotated = engine.rotate_authority_id()?;

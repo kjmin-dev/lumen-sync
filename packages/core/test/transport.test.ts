@@ -59,6 +59,7 @@ describe('HttpSyncTransport', () => {
           authorityId: 'auth-1',
           compactedThrough: 0,
           viewId: '',
+          clock: { nowMs: 1_000, maxDriftMs: 60_000 },
         }),
       );
     };
@@ -72,6 +73,7 @@ describe('HttpSyncTransport', () => {
       lastMutationId: 1,
       records: [],
       hasMore: false,
+      clock: { nowMs: 1_000, maxDriftMs: 60_000 },
       authorityId: 'auth-1',
       compactedThrough: 0,
       viewId: '',
@@ -227,6 +229,49 @@ describe('syncOnce', () => {
     expect(result.pages).toBe(3);
     expect(engine.getStatus()).toMatchObject({ pendingCount: 0, serverVersion: 5 });
     expect(engine.queryTable('t')).toHaveLength(5);
+  });
+
+  it('restamps the queue of a fast clock and retries the push once', async () => {
+    const DAY = 86_400_000;
+    const engine = new SyncEngine('c1', 1);
+    engine.mutate('t', 'a', { v: 1 }, DAY + 1_000);
+    engine.mutate('t', 'a', { v: 2 }, DAY + 1_001);
+    const accepted: number[] = [];
+    let knowsTime = true;
+    const transport: SyncTransport = {
+      push(_clientId, mutations) {
+        if (mutations.some((m) => m.hlc.wallMs > 61_000)) {
+          return Promise.reject(new SyncHttpError(422, 'clock_drift_exceeded', 'too far ahead'));
+        }
+        accepted.push(...mutations.map((m) => m.hlc.logical));
+        return Promise.resolve({
+          serverVersion: 1,
+          lastMutationId: 2,
+          appliedCount: 2,
+          deduplicatedCount: 0,
+          rejections: [],
+        });
+      },
+      pull: () =>
+        Promise.resolve({
+          serverVersion: 1,
+          lastMutationId: knowsTime ? accepted.length : 0,
+          records: [],
+          ...(knowsTime ? { clock: { nowMs: 1_000, maxDriftMs: 60_000 } } : {}),
+        }),
+    };
+    await syncOnce(engine, transport, () => DAY + 1_002);
+    expect(accepted).toEqual([1, 2]);
+    expect(engine.getStatus().pendingCount).toBe(0);
+    expect(engine.clockSkewMs).toBe(DAY + 2);
+
+    // Without the authority's time there is nothing to correct by: the error surfaces.
+    knowsTime = false;
+    const lost = new SyncEngine('c2', 2);
+    lost.mutate('t', 'a', { v: 1 }, DAY);
+    await expect(syncOnce(lost, transport, () => DAY)).rejects.toMatchObject({
+      code: 'clock_drift_exceeded',
+    });
   });
 
   it('refuses a partial page that does not advance', async () => {

@@ -104,6 +104,7 @@ async function routeD1(
     nodeId: config.nodeId,
     maxDriftMs: config.maxDriftMs,
     maxPullRecords: config.maxPullRecords,
+    maxPullBytes: config.maxPullBytes,
     limits: config.limits,
     policy: options.policy ?? null,
   });
@@ -179,6 +180,7 @@ async function exchangeD1Frame(
         authorityId: page.authorityId ?? (await authority.authorityId()),
         compactedThrough: page.compactedThrough ?? 0,
         viewId: page.viewId ?? '',
+        clock: page.clock,
       };
     }
     case 'ping':
