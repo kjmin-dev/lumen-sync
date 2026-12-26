@@ -51,8 +51,8 @@ impl Render for QueryView {
     }
 }
 
-fn title(text: &str) -> Option<Fields> {
-    Some(Fields::from_iter([("title".to_owned(), json!(text))]))
+fn title(text: &str) -> Fields {
+    Fields::from_iter([("title".to_owned(), json!(text))])
 }
 
 fn open_store(cx: &mut TestAppContext) -> Entity<SyncStore> {
@@ -62,7 +62,9 @@ fn open_store(cx: &mut TestAppContext) -> Entity<SyncStore> {
 
 fn write(store: &Entity<SyncStore>, table: &str, row: &str, text: &str, cx: &mut TestAppContext) {
     store.update(cx, |store, cx| {
-        store.mutate(table, row, title(text), cx).expect("mutate");
+        store
+            .mutate(table, row, Some(title(text)), cx)
+            .expect("mutate");
     });
     cx.run_until_parked();
 }
@@ -185,7 +187,7 @@ fn start_server() -> (SocketAddr, watch::Sender<bool>) {
 }
 
 /// Lets real sockets deliver until `done` holds.
-async fn wait_for(cx: &mut TestAppContext, what: &str, done: impl Fn(&mut TestAppContext) -> bool) {
+fn wait_for(cx: &mut TestAppContext, what: &str, done: impl Fn(&mut TestAppContext) -> bool) {
     for _ in 0..2_000 {
         cx.run_until_parked();
         if done(cx) {
@@ -198,7 +200,7 @@ async fn wait_for(cx: &mut TestAppContext, what: &str, done: impl Fn(&mut TestAp
 }
 
 #[gpui::test]
-async fn two_stores_sync_through_a_real_server(cx: &mut TestAppContext) {
+fn two_stores_sync_through_a_real_server(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let (addr, _stop) = start_server();
     let mut connect = |node| {
@@ -220,12 +222,10 @@ async fn two_stores_sync_through_a_real_server(cx: &mut TestAppContext) {
                 .first()
                 .is_some_and(|row| row.get("title") == Some(&json!("from a")))
         })
-    })
-    .await;
+    });
     wait_for(cx, "a's queue to drain", |cx| {
         a.read_with(cx, |store, cx| store.status().read(cx).pending_count == 0)
-    })
-    .await;
+    });
 
     for store in [&a, &b] {
         store.update(cx, |store, cx| {
@@ -243,10 +243,9 @@ async fn two_stores_sync_through_a_real_server(cx: &mut TestAppContext) {
         connection.read_with(cx, |c, _| {
             c.peers().iter().any(|p| p.state.client_id == "gpui-2")
         })
-    })
-    .await;
+    });
 
-    a.update(cx, |store, cx| store.disconnect(cx));
+    a.update(cx, SyncStore::disconnect);
     connection.read_with(cx, |c, _| {
         assert_eq!(c.snapshot().connection, ConnectionState::Stopped);
     });
