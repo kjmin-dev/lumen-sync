@@ -141,7 +141,7 @@ afterEach(() => {
 });
 
 describe('WebSocketSyncClient', () => {
-  it('subscribes, streams writes, and resends every unretired mutation after a drop', () => {
+  it('subscribes, streams writes, and resends every unretired mutation after a drop', async () => {
     const engine = new SyncEngine('c1', 7);
     engine.mutate('t', 'a', { v: 1 });
     engine.mutate('t', 'b', { v: 2 });
@@ -162,8 +162,10 @@ describe('WebSocketSyncClient', () => {
     });
     expect(ids(opening[1])).toEqual([1, 2]);
 
-    // New writes go out immediately, and only the new ones.
+    // New writes go out at the end of the turn, and only the new ones.
     engine.mutate('t', 'c', { v: 3 });
+    expect(first.take()).toEqual([]);
+    await Promise.resolve();
     expect(ids(first.take()[0])).toEqual([3]);
 
     // Only a complete page retires; the ack alone does nothing.
@@ -354,7 +356,7 @@ describe('WebSocketSyncClient', () => {
     client.stop();
   });
 
-  it('starts over from version 0 when a page reveals a new authority or a passed horizon', () => {
+  it('starts over from version 0 when a page reveals a new authority or a passed horizon', async () => {
     const engine = new SyncEngine('c1', 7);
     const client = harness(engine);
     client.start();
@@ -365,6 +367,7 @@ describe('WebSocketSyncClient', () => {
 
     // Tombstones up to 7 were purged while this replica sat at 5: rebuild, keep pushing.
     engine.mutate('t', 'c', { v: 1 });
+    await Promise.resolve();
     expect(ids(last().take()[0])).toEqual([1]);
     const behind = last();
     behind.deliver(page(9, 1, false, ['z'], 'auth-1', 7));
@@ -489,6 +492,26 @@ describe('WebSocketSyncClient', () => {
       state: { room: 'r', clientId: 'c1', cursorX: 1, cursorY: 2, selectionId: null, left: false },
     });
     client.stop();
+  });
+
+  it('pushes writes made in one turn together, and none after it was stopped', async () => {
+    const engine = new SyncEngine('c1', 7);
+    const client = harness(engine);
+    client.start();
+    const socket = last();
+    socket.open();
+    socket.take();
+    for (let i = 0; i < 50; i += 1) engine.mutate('t', `r${i}`, { i });
+    await Promise.resolve();
+    const frames = socket.take();
+    expect(frames).toHaveLength(1);
+    expect(ids(frames[0])).toHaveLength(50);
+
+    engine.mutate('t', 'late', { v: 1 });
+    client.stop();
+    await Promise.resolve();
+    expect(socket.take()).toEqual([]);
+    expect(engine.getStatus().pendingCount).toBe(51);
   });
 
   it('splits long queues into pushes of at most maxPushBatch', () => {
