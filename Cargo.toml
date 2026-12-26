@@ -10,7 +10,7 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
-lumen-sync-client = { path = "crates/lumen-sync-client" }
+lumen-sync-client = { path = "crates/lumen-sync-client", default-features = false }
 lumen-sync-core = { path = "crates/lumen-sync-core" }
 lumen-sync-server = { path = "crates/lumen-sync-server" }
 

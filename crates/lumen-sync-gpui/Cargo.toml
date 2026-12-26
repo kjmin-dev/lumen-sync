@@ -17,7 +17,7 @@ tls = ["lumen-sync-client/tls"]
 
 [dependencies]
 gpui.workspace = true
-lumen-sync-client = { path = "../lumen-sync-client", default-features = false }
+lumen-sync-client.workspace = true
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
