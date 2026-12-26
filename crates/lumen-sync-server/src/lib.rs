@@ -12,14 +12,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use ::http::StatusCode;
-use lumen_sync_core::{PresenceState, SqliteAuthorityEngine, SyncFrame};
+use ::http::{HeaderMap, StatusCode};
+use lumen_sync_core::{PresenceState, Principal, SqliteAuthorityEngine, SyncFrame};
 use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, watch};
 use tracing::{info, warn};
 
 pub use crate::authority::Authority;
-pub use crate::config::{ServerConfig, WS_BEARER_PREFIX, WS_PROTOCOL};
+use crate::config::bearer_tokens;
+pub use crate::config::{Authenticator, ServerConfig, WS_BEARER_PREFIX, WS_PROTOCOL};
 pub use crate::error::ApiError;
 
 /// Presence frames buffered per WebSocket session before a slow session starts skipping them.
@@ -36,6 +37,7 @@ pub(crate) struct PresenceEvent {
 /// Shared server state: configuration, the authority, and the presence hub.
 pub struct App {
     config: ServerConfig,
+    authenticator: Option<Box<dyn Authenticator>>,
     authority: Authority,
     presence: broadcast::Sender<PresenceEvent>,
     connections: Arc<Semaphore>,
@@ -46,6 +48,27 @@ pub struct App {
 
 impl App {
     pub fn new(engine: SqliteAuthorityEngine, config: ServerConfig) -> Result<Arc<Self>, String> {
+        Self::build(engine, config, None)
+    }
+
+    /// An app whose callers have identities, for an engine with a
+    /// [`Policy`](lumen_sync_core::Policy). `examples/policy_server.rs` is a complete one.
+    pub fn with_authenticator(
+        engine: SqliteAuthorityEngine,
+        config: ServerConfig,
+        authenticator: impl Authenticator + 'static,
+    ) -> Result<Arc<Self>, String> {
+        if config.auth_token.is_some() {
+            return Err("set either an auth token or an authenticator, not both".to_owned());
+        }
+        Self::build(engine, config, Some(Box::new(authenticator)))
+    }
+
+    fn build(
+        engine: SqliteAuthorityEngine,
+        config: ServerConfig,
+        authenticator: Option<Box<dyn Authenticator>>,
+    ) -> Result<Arc<Self>, String> {
         config.validate()?;
         let max_identifier_bytes = engine.limits().max_identifier_bytes;
         let authority =
@@ -55,6 +78,7 @@ impl App {
             presence: broadcast::Sender::new(PRESENCE_BUFFER),
             next_session: AtomicU64::new(1),
             max_identifier_bytes,
+            authenticator,
             authority,
             config,
         }))
@@ -66,6 +90,14 @@ impl App {
 
     pub const fn authority(&self) -> &Authority {
         &self.authority
+    }
+
+    /// The caller's identity, or `None` to answer 401.
+    fn authenticate(&self, headers: &HeaderMap) -> Option<Principal> {
+        match &self.authenticator {
+            Some(authenticator) => authenticator.authenticate(bearer_tokens(headers).next()),
+            None => self.config.authorized(headers).then(Principal::anonymous),
+        }
     }
 
     fn session_id(&self) -> u64 {

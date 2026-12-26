@@ -5,7 +5,8 @@ use http::StatusCode;
 use std::time::Duration;
 
 use lumen_sync_core::{
-    Compaction, MutationEnvelope, PullPage, PushReceipt, SqliteAuthorityEngine, SyncError,
+    Compaction, MutationEnvelope, Principal, PullPage, PushReceipt, Shape, SqliteAuthorityEngine,
+    SyncError,
 };
 use tokio::sync::watch;
 
@@ -78,6 +79,7 @@ impl Authority {
 
     pub async fn push(
         &self,
+        principal: Arc<Principal>,
         client_id: String,
         mutations: Vec<MutationEnvelope>,
         authority_id: Option<String>,
@@ -87,7 +89,7 @@ impl Authority {
         let receipt = self
             .run(move |engine| {
                 engine.verify_authority(authority_id.as_deref())?;
-                engine.apply_push(&client_id, &mutations, now_ms())
+                engine.apply_push_as(&principal, &client_id, &mutations, now_ms())
             })
             .await?;
         self.version.send_if_modified(|current| {
@@ -100,10 +102,24 @@ impl Authority {
         Ok(receipt)
     }
 
-    pub async fn pull(&self, client_id: String, since_version: u64) -> Result<PullPage, ApiError> {
+    pub async fn pull(
+        &self,
+        principal: Arc<Principal>,
+        client_id: String,
+        since_version: u64,
+        shape: Option<Arc<Shape>>,
+    ) -> Result<PullPage, ApiError> {
         let page_size = self.page_size;
-        self.run(move |engine| engine.pull(&client_id, since_version, page_size))
-            .await
+        self.run(move |engine| {
+            engine.pull_as(
+                &principal,
+                &client_id,
+                since_version,
+                shape.as_deref(),
+                page_size,
+            )
+        })
+        .await
     }
 
     pub async fn current_version(&self) -> Result<u64, ApiError> {
