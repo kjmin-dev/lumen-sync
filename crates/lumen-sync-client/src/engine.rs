@@ -134,12 +134,12 @@ impl SyncEngine {
 
     /// An engine with a random 128-bit client id and a random node id.
     pub fn with_random_identity() -> Result<Self, SyncError> {
-        let mut bytes = [0_u8; 20];
-        getrandom::fill(&mut bytes)
+        let (mut id, mut node) = ([0_u8; 16], [0_u8; 4]);
+        getrandom::fill(&mut id)
+            .and_then(|()| getrandom::fill(&mut node))
             .map_err(|err| SyncError::InvalidPush(format!("no system randomness: {err}")))?;
-        let (id, node) = bytes.split_at(16);
-        let client_id: String = id.iter().map(|byte| format!("{byte:02x}")).collect();
-        let node_id = node.iter().fold(0_u32, |acc, b| (acc << 8) | u32::from(*b));
+        let client_id = format!("{:032x}", u128::from_be_bytes(id));
+        let node_id = u32::from_be_bytes(node);
         Self::new(client_id, node_id)
     }
 

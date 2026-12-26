@@ -594,7 +594,7 @@ mod tests {
         session.start(&engine);
         assert_eq!(drain(&mut session).0, [(1, Duration::ZERO)]);
         session.engine_changed(&engine);
-        assert!(session.take_actions().is_empty(), "nothing before the open");
+        assert_eq!(session.take_actions(), [], "nothing before the open");
 
         session.handle(&mut engine, Event::Opened { conn: 1 }, NOW);
         let (_, frames, _) = drain(&mut session);
@@ -634,14 +634,14 @@ mod tests {
 
         // A late event of a replaced socket changes nothing.
         session.handle(&mut engine, closed(1), NOW);
-        assert!(session.take_actions().is_empty());
+        assert_eq!(session.take_actions(), []);
 
         session.handle(&mut engine, Event::Opened { conn: 3 }, NOW);
         assert_eq!(pushed_ids(&drain(&mut session).1), [vec![2]]);
         assert_eq!(session.snapshot().attempt, 2);
         session.handle(&mut engine, message(3, &delta(2, 2, "x")), NOW);
         assert_eq!(session.snapshot().attempt, 0);
-        assert!(engine.pending().is_empty());
+        assert_eq!(engine.pending(), []);
     }
 
     #[test]
@@ -656,11 +656,11 @@ mod tests {
         session.handle(&mut engine, message(1, &error("authority_mismatch")), NOW);
         let (connects, frames, closed) = drain(&mut session);
         assert_eq!((connects, closed), (vec![(2, Duration::ZERO)], true));
-        assert!(frames.is_empty());
+        assert_eq!(frames, []);
 
         session.handle(&mut engine, Event::Opened { conn: 2 }, NOW);
         let (_, frames, _) = drain(&mut session);
-        assert!(pushed_ids(&frames).is_empty(), "no push before the rebuild");
+        assert_eq!(pushed_ids(&frames).len(), 0, "no push before the rebuild");
         session.handle(&mut engine, message(2, &delta(9, 7, "new")), NOW);
         assert_eq!(pushed_ids(&drain(&mut session).1), [vec![8]]);
     }
@@ -682,7 +682,7 @@ mod tests {
         let _ = session.take_actions();
         write(&mut engine, "a");
         session.engine_changed(&engine);
-        assert!(session.take_actions().is_empty());
+        assert_eq!(session.take_actions(), []);
     }
 
     #[test]
@@ -715,7 +715,7 @@ mod tests {
         assert_eq!(session.take_actions().len(), 1);
         write(&mut engine, "a");
         session.engine_changed(&engine);
-        assert!(session.take_actions().is_empty());
+        assert_eq!(session.take_actions(), []);
 
         engine.set_online(true);
         session.engine_changed(&engine);
@@ -755,7 +755,7 @@ mod tests {
         session.handle(&mut engine, message(1, &peer), NOW);
         assert_eq!(session.snapshot().presence_revision, 1);
         assert_eq!(session.active_peers(NOW + 15_000).len(), 1);
-        assert!(session.active_peers(NOW + 15_001).is_empty());
+        assert_eq!(session.active_peers(NOW + 15_001).len(), 0);
     }
 
     #[test]
