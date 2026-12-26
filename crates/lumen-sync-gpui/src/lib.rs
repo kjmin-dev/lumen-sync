@@ -41,11 +41,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use gpui::{AppContext as _, Context, Entity, Task, WeakEntity};
+use gpui::{AppContext as _, Context, Entity, EventEmitter, Task, WeakEntity};
 pub use lumen_sync_client::{
-    ConnectionSnapshot, ConnectionState, Endpoint, Fields, MutationEnvelope, Peer, Presence,
-    PullPage, RebaseOutcome, ResyncReason, Row, Rows, SessionOptions, SyncEngine, SyncError,
-    SyncStatus,
+    Condition, ConnectionSnapshot, ConnectionState, Endpoint, Fields, MutationEnvelope, Op, Peer,
+    Presence, PullPage, RebaseOutcome, Rejection, ResyncReason, Row, Rows, SessionOptions, Shape,
+    SyncEngine, SyncError, SyncStatus, TableShape,
 };
 use lumen_sync_client::{Connector, Event, Session};
 
@@ -97,6 +97,13 @@ impl Connection {
         &self.peers
     }
 }
+
+/// A write the authority's policy refused, emitted by [`SyncStore`]: `cx.subscribe` to show why it
+/// disappears.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rejected(pub Rejection);
+
+impl EventEmitter<Rejected> for SyncStore {}
 
 /// A replica, its connection, and the entities views observe.
 #[derive(Debug)]
@@ -212,6 +219,14 @@ impl SyncStore {
         Ok(mutation)
     }
 
+    /// Subscribes to other rows (`None`: all the caller may read). Queries keep the old rows until
+    /// the new ones are complete.
+    pub fn set_shape(&mut self, shape: Option<Shape>, cx: &mut Context<Self>) {
+        self.engine.set_shape(shape);
+        self.session.engine_changed(&self.engine);
+        self.sync(cx);
+    }
+
     /// `false` partitions the replica from the authority; writes keep queueing.
     pub fn set_online(&mut self, online: bool, cx: &mut Context<Self>) {
         self.engine.set_online(online);
@@ -247,6 +262,9 @@ impl SyncStore {
         let actions = self.session.take_actions();
         if let Some(connector) = &self.connector {
             connector.run(actions);
+        }
+        for rejection in self.session.take_rejections() {
+            cx.emit(Rejected(rejection));
         }
 
         let engine = &mut self.engine;

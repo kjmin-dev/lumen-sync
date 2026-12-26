@@ -10,9 +10,12 @@ use gpui::{
     AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, TestAppContext,
     Window, div,
 };
-use lumen_sync_core::{DeltaRecord, Hlc, SqliteAuthorityEngine};
+use lumen_sync_core::{
+    Decision, DeltaRecord, Hlc, Policy, Principal, SqliteAuthorityEngine, Write,
+};
 use lumen_sync_gpui::{
-    ConnectionState, Endpoint, Fields, Presence, PullPage, Query, SyncEngine, SyncStore,
+    Condition, ConnectionState, Endpoint, Fields, Op, Presence, PullPage, Query, Rejected, Shape,
+    SyncEngine, SyncStore, TableShape,
 };
 use lumen_sync_server::{App, ServerConfig, serve};
 use serde_json::{Value, json};
@@ -116,6 +119,7 @@ fn an_unchanged_query_renders_zero_more_times_across_unrelated_writes(cx: &mut T
         has_more: false,
         authority_id: "authority".to_owned(),
         compacted_through: 0,
+        view_id: String::new(),
     };
     store.update(cx, |store, cx| {
         store.rebase(page, cx).expect("rebase");
@@ -163,6 +167,23 @@ fn status_follows_the_replica_and_rejected_writes_change_nothing(cx: &mut TestAp
     status.read_with(cx, |status, _| assert_eq!(status.pending_count, 1));
 }
 
+/// Refuses writes to every table but `tasks`.
+struct TasksOnly;
+
+impl Policy for TasksOnly {
+    fn revision(&self) -> &'static str {
+        "1"
+    }
+
+    fn authorize(&self, _: &Principal, write: &Write<'_>) -> Decision {
+        if write.table == "tasks" {
+            Decision::Accept
+        } else {
+            Decision::Reject("read-only".to_owned())
+        }
+    }
+}
+
 /// Runs a real server on its own thread. It stops when the returned sender is dropped.
 fn start_server() -> (SocketAddr, watch::Sender<bool>) {
     let (stop, stop_rx) = watch::channel(false);
@@ -170,7 +191,9 @@ fn start_server() -> (SocketAddr, watch::Sender<bool>) {
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
         runtime.block_on(async move {
-            let engine = SqliteAuthorityEngine::open_in_memory(1, 60_000).expect("engine");
+            let engine = SqliteAuthorityEngine::open_in_memory(1, 60_000)
+                .expect("engine")
+                .with_policy(Arc::new(TasksOnly));
             let app = App::new(engine, ServerConfig::default()).expect("app");
             let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
             addr_tx
@@ -224,6 +247,42 @@ async fn two_stores_sync_through_a_real_server(cx: &mut TestAppContext) {
     .await;
     wait_for(cx, "a's queue to drain", |cx| {
         a.read_with(cx, |store, cx| store.status().read(cx).pending_count == 0)
+    })
+    .await;
+
+    let refused = Rc::new(Cell::new(0));
+    let count = Rc::clone(&refused);
+    let _subscription = cx.update(|cx| {
+        cx.subscribe(&a, move |_, Rejected(rejection), _| {
+            assert_eq!(rejection.reason, "read-only");
+            count.set(count.get() + 1);
+        })
+    });
+    let labels = a.update(cx, |store, cx| store.query("labels", cx));
+    write(&a, "labels", "l1", "x", cx);
+    labels.read_with(cx, |query, _| assert_eq!(query.rows().len(), 1));
+    wait_for(cx, "the refused write to roll back", |cx| {
+        labels.read_with(cx, |query, _| query.rows().is_empty())
+    })
+    .await;
+    assert_eq!(refused.get(), 1);
+
+    write(&a, "tasks", "t2", "second", cx);
+    let only_second = Shape {
+        tables: vec![TableShape {
+            table: "tasks".to_owned(),
+            r#where: vec![Condition {
+                field: "title".to_owned(),
+                op: Op::Eq,
+                value: json!("second"),
+            }],
+        }],
+    };
+    b.update(cx, |store, cx| store.set_shape(Some(only_second), cx));
+    wait_for(cx, "b's shape", |cx| {
+        rows.read_with(cx, |query, _| {
+            query.rows().len() == 1 && query.rows()[0].id() == "t2"
+        })
     })
     .await;
 

@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use lumen_sync_core::{DeltaRecord, Hlc, MutationEnvelope, PullPage, SyncError};
+use lumen_sync_core::{DeltaRecord, Hlc, MutationEnvelope, PullPage, Shape, SyncError};
 use serde_json::{Map, Value};
 
 /// Fields of one row. Values are JSON scalars.
@@ -46,6 +46,8 @@ pub enum ResyncReason {
     /// It is talking to a different or restored authority. Pushes stop until the rebuild
     /// completes and pending mutations are renumbered after the new authority's watermark.
     Authority,
+    /// Its shape or its read permissions changed. Mutation ids stay valid.
+    View,
 }
 
 /// Result of [`SyncEngine::rebase`].
@@ -75,6 +77,7 @@ struct Resync {
     staging: Tables,
     cursor: u64,
     authority_id: Option<String>,
+    view_id: Option<String>,
     horizon: u64,
 }
 
@@ -95,6 +98,9 @@ pub struct SyncEngine {
     server_version: u64,
     authority: Option<String>,
     compacted_through: u64,
+    shape: Option<Shape>,
+    view_id: String,
+    subscription_epoch: u64,
     resync: Option<Resync>,
     epoch: u64,
     online: bool,
@@ -123,6 +129,9 @@ impl SyncEngine {
             server_version: 0,
             authority: None,
             compacted_through: 0,
+            shape: None,
+            view_id: String::new(),
+            subscription_epoch: 0,
             resync: None,
             epoch: 0,
             online: true,
@@ -155,6 +164,30 @@ impl SyncEngine {
     /// Incremented whenever pending mutations are renumbered (after an `Authority` resync).
     pub const fn mutation_epoch(&self) -> u64 {
         self.epoch
+    }
+
+    /// The rows this replica subscribes to; `None` for all it may read.
+    pub const fn shape(&self) -> Option<&Shape> {
+        self.shape.as_ref()
+    }
+
+    /// Incremented by every [`set_shape`](Self::set_shape) that changed the shape.
+    pub const fn subscription_epoch(&self) -> u64 {
+        self.subscription_epoch
+    }
+
+    /// Subscribes to other rows. The base is rebuilt from version 0, and queries show the old
+    /// rows until it is complete. Pending mutations are kept, inside the shape or not.
+    pub fn set_shape(&mut self, shape: Option<Shape>) {
+        if shape == self.shape {
+            return;
+        }
+        self.shape = shape;
+        self.subscription_epoch += 1;
+        // A replica that never pulled has nothing to rebuild.
+        if self.server_version != 0 || self.resync.is_some() {
+            self.begin_resync(ResyncReason::View);
+        }
     }
 
     /// Version the next pull must start from: 0 at the start of a resync.
@@ -202,6 +235,7 @@ impl SyncEngine {
             staging: Tables::new(),
             cursor: 0,
             authority_id: None,
+            view_id: None,
             horizon: 0,
         });
     }
@@ -274,6 +308,10 @@ impl SyncEngine {
             self.begin_resync(ResyncReason::Authority);
             return Ok(RebaseOutcome::Resync);
         }
+        if self.server_version != 0 && self.view_id != page.view_id {
+            self.begin_resync(ResyncReason::View);
+            return Ok(RebaseOutcome::Resync);
+        }
         // A page whose `since` is behind the horizon may lack purged deletes, unless the replica
         // already saw that horizon (its whole base was read after the purge).
         let horizon = page.compacted_through;
@@ -297,6 +335,7 @@ impl SyncEngine {
             set_record(&mut self.base, record);
         }
         self.authority = Some(page.authority_id);
+        self.view_id = page.view_id;
         self.compacted_through = self.compacted_through.max(horizon);
         if !page.has_more {
             self.acknowledge(page.last_mutation_id, now_ms);
@@ -325,12 +364,25 @@ impl SyncEngine {
             return Err(SyncError::InvalidFrame("no resync in progress"));
         };
         let fresh = fresh_records(page.records, page.server_version, resync.cursor)?;
-        if resync
-            .authority_id
-            .as_ref()
-            .is_some_and(|id| *id != page.authority_id)
-        {
+        // Pages of one rebuild must come from one authority. When the replica was rebuilding for
+        // another reason, that is the one its mutation ids belong to: a replaced authority needs
+        // them renumbered.
+        let rebuilding = resync.authority_id.as_ref();
+        let expected = match resync.reason {
+            ResyncReason::Authority => rebuilding,
+            ResyncReason::Compacted | ResyncReason::View => rebuilding.or(self.authority.as_ref()),
+        };
+        if expected.is_some_and(|id| *id != page.authority_id) {
             self.begin_resync(ResyncReason::Authority);
+            return Ok(RebaseOutcome::Resync);
+        }
+        if resync
+            .view_id
+            .as_ref()
+            .is_some_and(|id| *id != page.view_id)
+        {
+            let reason = resync.reason;
+            self.begin_resync(reason);
             return Ok(RebaseOutcome::Resync);
         }
         let horizon = page.compacted_through;
@@ -342,6 +394,7 @@ impl SyncEngine {
         }
         self.clock = observe_all(&self.clock, &fresh, now_ms)?;
         resync.authority_id = Some(page.authority_id);
+        resync.view_id = Some(page.view_id);
         resync.horizon = resync.horizon.max(horizon);
         for record in fresh {
             set_record(&mut resync.staging, record);
@@ -365,6 +418,7 @@ impl SyncEngine {
         self.base = done.staging;
         self.server_version = done.cursor;
         self.authority = done.authority_id;
+        self.view_id = done.view_id.unwrap_or_default();
         self.compacted_through = done.horizon;
         match done.reason {
             ResyncReason::Authority => {
@@ -380,7 +434,9 @@ impl SyncEngine {
                 self.next_mutation_id = id + 1;
                 self.epoch += 1;
             }
-            ResyncReason::Compacted => self.acknowledge(page.last_mutation_id, now_ms),
+            ResyncReason::Compacted | ResyncReason::View => {
+                self.acknowledge(page.last_mutation_id, now_ms);
+            }
         }
         self.reproject(touched);
         Ok(RebaseOutcome::Applied)
@@ -544,6 +600,7 @@ mod tests {
             has_more: false,
             authority_id: AUTHORITY.to_owned(),
             compacted_through: 0,
+            view_id: String::new(),
         }
     }
 
@@ -733,6 +790,58 @@ mod tests {
             e.rebase(compacted(8, 1), 1_400).expect("again"),
             RebaseOutcome::Applied
         );
+    }
+
+    #[test]
+    fn a_changed_view_rebuilds_the_base_and_keeps_the_queue() {
+        let mut e = engine();
+        let seed = vec![record(3, "tasks", "old", Some(json!({"n": 1})))];
+        e.rebase(page(3, 0, seed), 1_000).expect("seed");
+        e.mutate("tasks", "mine", Some(fields(json!({"n": 2}))), 1_100)
+            .expect("mutate");
+        let shape = Shape { tables: vec![] };
+        e.set_shape(Some(shape.clone()));
+        e.set_shape(Some(shape));
+        assert_eq!(e.subscription_epoch(), 1);
+        assert_eq!(e.resyncing(), Some(ResyncReason::View));
+        assert_eq!((e.pull_cursor(), e.pushable().len()), (0, 1));
+
+        let selected = |version, records| PullPage {
+            view_id: "shaped".to_owned(),
+            ..page(version, 0, records)
+        };
+        let new = vec![record(3, "tasks", "new", Some(json!({"n": 3})))];
+        e.rebase(selected(4, new), 1_200).expect("rebuild");
+        assert_eq!(
+            view(&mut e, "tasks"),
+            json!([{"id": "mine", "n": 2}, {"id": "new", "n": 3}])
+        );
+        assert_eq!(e.mutation_epoch(), 0);
+
+        // The authority's side can change it too, as a policy does with new permissions.
+        let outcome = e.rebase(page(5, 0, vec![]), 1_300).expect("other view");
+        assert_eq!(outcome, RebaseOutcome::Resync);
+    }
+
+    #[test]
+    fn an_authority_replaced_during_a_rebuild_renumbers_the_queue() {
+        let mut e = engine();
+        e.rebase(page(3, 4, vec![]), 1_000).expect("seed");
+        e.mutate("tasks", "t", Some(fields(json!({"n": 1}))), 1_100)
+            .expect("mutate");
+        assert_eq!(e.pending()[0].mutation_id, 5);
+        e.set_shape(Some(Shape { tables: vec![] }));
+        let from_new = || PullPage {
+            authority_id: "authority-2".to_owned(),
+            ..page(1, 0, vec![])
+        };
+        assert_eq!(
+            e.rebase(from_new(), 1_200).expect("page"),
+            RebaseOutcome::Resync
+        );
+        assert_eq!(e.resyncing(), Some(ResyncReason::Authority));
+        e.rebase(from_new(), 1_300).expect("rebuild");
+        assert_eq!(e.pushable()[0].mutation_id, 1);
     }
 
     #[test]
