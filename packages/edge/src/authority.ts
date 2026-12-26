@@ -340,6 +340,14 @@ export function applyMutation(
  * inside a Cloudflare Durable Object's SQLite storage (or any `SyncSqlStorage` adapter).
  */
 export class SqliteAuthority {
+  /** Whether `storage` holds an authority already. Reads only: an empty storage stays empty. */
+  static exists(storage: SyncSqlStorage): boolean {
+    const found = storage.exec<TableNameRow>(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sync_meta'",
+    );
+    return found.length > 0;
+  }
+
   private readonly storage: SyncSqlStorage;
   private readonly maxDriftMs: number;
   private readonly limits: PushLimits;

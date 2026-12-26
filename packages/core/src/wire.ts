@@ -33,6 +33,8 @@ export interface PresenceState {
   readonly cursorX: number;
   readonly cursorY: number;
   readonly selectionId: string | null;
+  /** The client left the room, by itself or because its last session there ended. */
+  readonly left: boolean;
 }
 
 export type SyncFrame =
@@ -362,6 +364,7 @@ function parseFrame(value: unknown): SyncFrame {
           cursorX: int32(state, 'cursorX', 'frame.state'),
           cursorY: int32(state, 'cursorY', 'frame.state'),
           selectionId: selection ?? null,
+          left: bool(state, 'left', 'frame.state'),
         },
       };
     }

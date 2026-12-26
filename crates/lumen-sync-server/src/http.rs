@@ -250,7 +250,8 @@ pub(crate) async fn exchange(
         SyncFrame::Ping { sent_at_ms } => Ok(SyncFrame::Pong { sent_at_ms }),
         SyncFrame::Presence { state } => {
             // Fanned out to WebSocket sessions in the room and echoed to the HTTP caller.
-            app.publish_presence(None, &state)?;
+            app.validate_presence(&state)?;
+            app.presence.publish(None, state.clone())?;
             Ok(SyncFrame::Presence { state })
         }
         other @ (SyncFrame::PushAck { .. }

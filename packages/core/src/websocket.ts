@@ -209,9 +209,12 @@ export class WebSocketSyncClient {
     this.update({ connection: 'stopped' });
   }
 
-  /** Peers seen in any joined room within the presence TTL. */
-  activePeers(): readonly PeerPresence[] {
-    return this.presence.activePeers(this.now());
+  /**
+   * Peers seen within the presence TTL, in `room` or in every joined room. A peer in several
+   * rooms has one entry in each.
+   */
+  activePeers(room?: string): readonly PeerPresence[] {
+    return this.presence.activePeers(this.now(), room);
   }
 
   /** Drops the current socket as a network failure would; the client reconnects with backoff. */
@@ -225,7 +228,7 @@ export class WebSocketSyncClient {
    * Coordinates are rounded. Throws on a state the authority would refuse: it is sent again on
    * every session, so it would end each of them.
    */
-  sendPresence(state: Omit<PresenceState, 'clientId'>): boolean {
+  sendPresence(state: Omit<PresenceState, 'clientId' | 'left'>): boolean {
     checkIdentifier('room', state.room, DEFAULT_MUTATION_LIMITS);
     if (state.selectionId !== null && state.selectionId !== '') {
       checkIdentifier('selectionId', state.selectionId, DEFAULT_MUTATION_LIMITS);
@@ -239,9 +242,21 @@ export class WebSocketSyncClient {
       cursorX: coordinate(state.cursorX),
       cursorY: coordinate(state.cursorY),
       selectionId: state.selectionId,
+      left: false,
     };
     this.ownPresence.set(state.room, full);
     return this.send({ kind: 'presence', state: full });
+  }
+
+  /** Leaves a presence room. Its peers are told at once. */
+  leaveRoom(room: string): void {
+    const state = this.ownPresence.get(room);
+    if (state) {
+      this.ownPresence.delete(room);
+      this.send({ kind: 'presence', state: { ...state, left: true } });
+    }
+    this.presence.remove(room);
+    this.update({ presenceRevision: this.snapshot.presenceRevision + 1 });
   }
 
   private readonly onEngineChange = (): void => {
@@ -368,7 +383,7 @@ export class WebSocketSyncClient {
         return;
       }
       case 'presence':
-        this.presence.upsert({ ...frame.state, updatedAtMs: this.now() });
+        this.onPeer(frame.state);
         this.update({ presenceRevision: this.snapshot.presenceRevision + 1 });
         return;
       case 'pong':
@@ -399,6 +414,11 @@ export class WebSocketSyncClient {
         this.recordError('unexpected_frame', `authority sent ${frame.kind}`);
         this.dropSocket('unexpected frame');
     }
+  }
+
+  private onPeer({ left, ...peer }: PresenceState): void {
+    if (left) this.presence.remove(peer.room, peer.clientId);
+    else this.presence.upsert({ ...peer, updatedAtMs: this.now() });
   }
 
   /** Subscribes, or continues a catch-up: the authority sends one partial page per request. */

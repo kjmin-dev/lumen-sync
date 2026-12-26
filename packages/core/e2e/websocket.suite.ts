@@ -180,6 +180,14 @@ export function registerWebSocketSuite(
         { clientId: expect.stringContaining('ws-p2-') },
       ]);
       expect(elsewhere.presence.activePeers(Date.now())).toEqual([]);
+
+      // Leaving shows at once, not when the entry expires.
+      one.leaveRoom(room);
+      await until(() => two.activePeers().length === 0, 'the departure');
+      one.sendPresence({ room, cursorX: 1, cursorY: 1, selectionId: null });
+      await until(() => two.activePeers().length === 1, 'the return');
+      one.stop();
+      await until(() => two.activePeers().length === 0, 'the closed session');
     });
 
     it('authenticates with the bearer subprotocol', async () => {

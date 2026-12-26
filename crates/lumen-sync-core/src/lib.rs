@@ -242,6 +242,8 @@ pub struct PresenceState {
     pub cursor_x: i32,
     pub cursor_y: i32,
     pub selection_id: Option<String>,
+    /// The client left the room, by itself or because its last session there ended.
+    pub left: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -610,6 +612,19 @@ pub struct Compaction {
     pub purge_floor: Option<Hlc>,
 }
 
+/// What a committed push survives.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Durability {
+    /// Every commit reaches the disk before it is acknowledged (`synchronous = FULL`).
+    #[default]
+    Full,
+    /// Commits reach the disk at the next checkpoint (`synchronous = NORMAL`). They survive a
+    /// crash of the process, but a power failure can lose the newest ones after they were
+    /// acknowledged. Replicas that saw them do not notice once newer commits reuse their
+    /// versions, and stay different for good. Only for data that can be thrown away.
+    Normal,
+}
+
 pub struct SqliteAuthorityEngine {
     conn: Connection,
     clock: Hlc,
@@ -759,6 +774,16 @@ impl SqliteAuthorityEngine {
             compacted_through: horizon,
             purge_floor: floor,
         })
+    }
+
+    /// Replaces [`Durability::Full`].
+    pub fn with_durability(self, durability: Durability) -> Result<Self, SyncError> {
+        let mode = match durability {
+            Durability::Full => "FULL",
+            Durability::Normal => "NORMAL",
+        };
+        self.conn.pragma_update(None, "synchronous", mode)?;
+        Ok(self)
     }
 
     /// Replaces the default [`PushLimits`].
@@ -1291,7 +1316,7 @@ const MIGRATE_2_TO_3: &str = "
     ALTER TABLE sync_rows ADD COLUMN left_json TEXT;";
 
 fn init_schema(conn: &mut Connection) -> Result<(), SyncError> {
-    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;")?;
     let tx = conn.transaction()?;
     let found: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
     match found {
@@ -1599,6 +1624,7 @@ mod tests {
                 cursor_x: 320,
                 cursor_y: 180,
                 selection_id: Some("card-9".to_owned()),
+                left: false,
             },
         };
         let bytes = frame.encode().expect("encode");
@@ -1998,6 +2024,23 @@ mod tests {
             assert_eq!(err.code(), "limit_exceeded", "{err}");
         }
         assert_eq!(engine.client_watermark("c1").expect("mark"), 0);
+    }
+
+    /// An acknowledged push must not disappear in a power failure.
+    #[test]
+    fn commits_are_synced_to_disk_unless_asked_otherwise() {
+        let mode = |engine: &SqliteAuthorityEngine| -> i64 {
+            engine
+                .conn
+                .pragma_query_value(None, "synchronous", |r| r.get(0))
+                .expect("pragma")
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let open =
+            || SqliteAuthorityEngine::open(dir.path().join("a.db"), 1, 60_000).expect("open");
+        assert_eq!(mode(&open()), 2, "FULL");
+        let relaxed = open().with_durability(Durability::Normal).expect("pragma");
+        assert_eq!(mode(&relaxed), 1, "NORMAL");
     }
 
     #[test]

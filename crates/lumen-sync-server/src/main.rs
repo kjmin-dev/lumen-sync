@@ -2,13 +2,21 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use clap::Parser;
-use lumen_sync_core::{DEFAULT_PAGE_BYTES, PushLimits, SqliteAuthorityEngine};
+use clap::{Parser, ValueEnum};
+use lumen_sync_core::{DEFAULT_PAGE_BYTES, Durability, PushLimits, SqliteAuthorityEngine};
 use lumen_sync_server::{App, ServerConfig, serve};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum DurabilityArg {
+    /// Sync every commit to disk before acknowledging it.
+    Full,
+    /// Faster, but a power failure can lose acknowledged writes and leave replicas different.
+    Normal,
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -26,6 +34,9 @@ struct Args {
     /// Maximum tolerated remote HLC drift in milliseconds.
     #[arg(long, default_value_t = 60_000)]
     max_drift_ms: u64,
+    /// What an acknowledged write survives.
+    #[arg(long, value_enum, default_value = "full")]
+    durability: DurabilityArg,
     /// Bearer token required on `/v1/*` (at least 16 characters of [A-Za-z0-9._~-]).
     #[arg(long, env = "LUMEN_SYNC_AUTH_TOKEN", hide_env_values = true)]
     auth_token: Option<String>,
@@ -141,7 +152,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         SqliteAuthorityEngine::open(&args.db, 1, args.max_drift_ms)?
     }
     .with_limits(args.limits())
-    .with_page_bytes(args.max_pull_bytes);
+    .with_page_bytes(args.max_pull_bytes)
+    .with_durability(match args.durability {
+        DurabilityArg::Full => Durability::Full,
+        DurabilityArg::Normal => Durability::Normal,
+    })?;
     if args.rotate_authority_id {
         let previous = engine.authority_id().to_owned();
         let rotated = engine.rotate_authority_id()?;

@@ -128,9 +128,15 @@ export interface OpenReplicaOptions {
   readonly maxDriftMs?: number;
   /** Defaults to `DEFAULT_MUTATION_LIMITS`; see `SyncEngine.mutate`. */
   readonly limits?: MutationLimits;
-  /** Delay before a failed write is retried as one full rewrite. Defaults to 1 s. */
+  /**
+   * Delay before a failed write is retried as one full rewrite. Defaults to 1 s, and doubles with
+   * every further failure up to 1 min.
+   */
   readonly retryMs?: number;
 }
+
+/** A full disk seldom frees itself within seconds, and every retry rewrites the whole replica. */
+const MAX_RETRY_MS = 60_000;
 
 interface FlushWaiter {
   readonly seq: number;
@@ -151,7 +157,8 @@ function randomNodeId(): number {
  * accepted a mutation this replica then forgot in a crash, the next mutation would reuse its id
  * and be discarded as a retry. Await `flush()` before closing a tab to make the latest writes
  * durable. A failed write is retried after `retryMs` as one full rewrite of the state; `flush()`
- * rejects with the failure, and `lastError` keeps it until a write succeeds.
+ * rejects with the failure, and `lastError` and `SyncStatus.storageError` keep it until a write
+ * succeeds. Show it: until then, new writes exist only in this tab.
  */
 export class PersistedReplica {
   readonly engine: SyncEngine;
@@ -166,6 +173,7 @@ export class PersistedReplica {
   private waiters: FlushWaiter[] = [];
   private detach: (() => void) | null = null;
   private error: unknown = null;
+  private failures = 0;
   private closed = false;
 
   private constructor(store: ReplicaStore, engine: SyncEngine, restored: boolean, retryMs: number) {
@@ -251,6 +259,8 @@ export class PersistedReplica {
           return;
         }
         this.error = null;
+        this.failures = 0;
+        this.engine.setStorageError(null);
         this.engine.markDurable(seq);
         this.settle(seq);
       }
@@ -267,6 +277,9 @@ export class PersistedReplica {
 
   private fail(error: unknown): void {
     this.error = error;
+    this.engine.setStorageError(error instanceof Error ? error.message : String(error));
+    const delay = Math.min(this.retryMs * 2 ** this.failures, Math.max(MAX_RETRY_MS, this.retryMs));
+    this.failures += 1;
     // What failed may be half-known to the store; the retry rewrites the whole state instead.
     this.queue = [];
     const waiters = this.waiters;
@@ -275,6 +288,6 @@ export class PersistedReplica {
     this.retryTimer = setTimeout(() => {
       this.retryTimer = null;
       if (!this.closed) this.engine.persistFull();
-    }, this.retryMs);
+    }, delay);
   }
 }

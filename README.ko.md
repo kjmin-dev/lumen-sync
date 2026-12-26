@@ -96,7 +96,7 @@ replica.engine.mutate('issues', 'iss-2', { title: '탭을 닫아도 유지' });
 new WebSocketSyncClient(replica.engine, { url: 'wss://sync.example/v1/ws' }).start();
 ```
 
-서버는 `--tombstone-retention-ms`로 오래된 삭제 tombstone을 정리할 수 있습니다. 정리 시점보다 오래 오프라인이었던 replica는 기본 상태를 자동으로 다시 구성합니다. 백업에서 데이터베이스를 복원한 뒤에는 서버를 `--rotate-authority-id`로 한 번 실행하세요([상세](docs/design.md#resync)).
+서버는 `--tombstone-retention-ms`로 오래된 삭제 tombstone을 정리할 수 있습니다. 정리 시점보다 오래 오프라인이었던 replica는 기본 상태를 자동으로 다시 구성합니다. 모든 push는 디스크에 기록된 뒤에 확인됩니다. `--durability normal`은 더 빠르지만 정전 시 이미 확인된 쓰기를 잃을 수 있습니다([상세](docs/design.md#durability)). 백업에서 데이터베이스를 복원한 뒤에는 서버를 `--rotate-authority-id`로 한 번 실행하세요([상세](docs/design.md#resync)).
 
 ## Cloudflare Edge 호스트
 

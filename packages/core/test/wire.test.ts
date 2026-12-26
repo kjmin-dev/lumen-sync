@@ -92,7 +92,14 @@ const FIXTURES: Readonly<Record<string, SyncFrame>> = {
   },
   presence: {
     kind: 'presence',
-    state: { room: 'board-1', clientId: 'client-a', cursorX: -12, cursorY: 480, selectionId: null },
+    state: {
+      room: 'board-1',
+      clientId: 'client-a',
+      cursorX: -12,
+      cursorY: 480,
+      selectionId: null,
+      left: false,
+    },
   },
   ping: { kind: 'ping', sentAtMs: 1_764_590_000_123 },
   pong: { kind: 'pong', sentAtMs: 1_764_590_000_123 },

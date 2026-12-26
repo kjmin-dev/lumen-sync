@@ -14,11 +14,11 @@ use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
 use http::header::{self, HeaderValue};
 use http::{HeaderMap, Request, Response, StatusCode};
-use hyper::body::Incoming;
+use hyper::body::{Bytes, Incoming};
 use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
 use lumen_sync_core::{PresenceState, Principal, Shape, SyncFrame};
-use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
@@ -30,7 +30,8 @@ use tracing::{debug, error, info};
 use crate::config::{WS_PROTOCOL, offered_protocols};
 use crate::error::ApiError;
 use crate::http::Body;
-use crate::{App, ConnContext, PresenceEvent, frame_kind};
+use crate::presence::{Outbox, mailbox};
+use crate::{App, ConnContext, frame_kind};
 
 type Socket = WebSocketStream<TokioIo<Upgraded>>;
 type Sink = SplitSink<Socket, Message>;
@@ -105,8 +106,9 @@ pub(crate) fn upgrade(
                     Some(config),
                 )
                 .await;
-                Session::new(app, ctx.peer, principal)
-                    .run(socket, &ctx)
+                let (outbox, presence) = mailbox();
+                Session::new(app, ctx.peer, principal, outbox)
+                    .run(socket, presence, &ctx)
                     .await;
             }
             Err(err) => debug!(peer = %ctx.peer, %err, "websocket upgrade failed"),
@@ -165,10 +167,12 @@ struct Session {
     /// every LWW comparison) still reaches the replica and retires its pending mutations.
     delivered_mark: Option<u64>,
     rooms: HashSet<String>,
+    /// Where the hub delivers presence of those rooms.
+    outbox: Outbox,
 }
 
 impl Session {
-    fn new(app: Arc<App>, peer: SocketAddr, principal: Arc<Principal>) -> Self {
+    fn new(app: Arc<App>, peer: SocketAddr, principal: Arc<Principal>, outbox: Outbox) -> Self {
         Self {
             id: app.session_id(),
             app,
@@ -179,15 +183,15 @@ impl Session {
             shape: None,
             delivered_mark: None,
             rooms: HashSet::new(),
+            outbox,
         }
     }
 
-    async fn run(mut self, socket: Socket, ctx: &ConnContext) {
+    async fn run(mut self, socket: Socket, mut presence: mpsc::Receiver<Bytes>, ctx: &ConnContext) {
         let (mut sink, mut stream) = socket.split();
         let mut shutdown = ctx.shutdown.clone();
         let mut versions = self.app.authority.subscribe();
         versions.mark_unchanged();
-        let mut presence = self.app.presence.subscribe();
         let idle_timeout = self.app.config.ws_idle_timeout;
         let idle = tokio::time::sleep(idle_timeout);
         tokio::pin!(idle);
@@ -223,13 +227,10 @@ impl Session {
                     Ok(()) => self.stream_deltas(&mut sink, false).await,
                     Err(_) => Flow::Close(CloseCode::Away, "server shutting down"),
                 },
-                event = presence.recv() => match event {
-                    Ok(event) => self.on_presence(event, &mut sink).await,
-                    Err(RecvError::Lagged(skipped)) => {
-                        debug!(session = self.id, skipped, "presence lagged; dropped stale frames");
-                        Flow::Continue
-                    }
-                    Err(RecvError::Closed) => Flow::Close(CloseCode::Away, "server shutting down"),
+                // Never closed: the session holds a sender of its own.
+                Some(frame) = presence.recv() => match self.send_bytes(&mut sink, frame).await {
+                    Ok(()) => Flow::Continue,
+                    Err(()) => Flow::End,
                 },
                 () = &mut idle => Flow::Close(CloseCode::Away, "idle timeout"),
             };
@@ -240,6 +241,9 @@ impl Session {
             }
         };
 
+        for room in std::mem::take(&mut self.rooms) {
+            self.leave(&room);
+        }
         if let Some((code, reason)) = close {
             let frame = CloseFrame {
                 code,
@@ -405,6 +409,15 @@ impl Session {
         if let Err(err) = self.bind(&state.client_id) {
             return self.reject_and_close(sink, err, CloseCode::Policy).await;
         }
+        if let Err(err) = self.app.validate_presence(&state) {
+            return self.reject(sink, err).await;
+        }
+        if state.left {
+            if self.rooms.remove(&state.room) {
+                self.leave(&state.room);
+            }
+            return Flow::Continue;
+        }
         if !self.rooms.contains(&state.room)
             && self.rooms.len() >= self.app.config.max_rooms_per_session
         {
@@ -418,26 +431,21 @@ impl Session {
             );
             return self.reject(sink, err).await;
         }
-        if let Err(err) = self.app.publish_presence(Some(self.id), &state) {
-            return self.reject(sink, err).await;
-        }
         // Sending presence to a room is what joins it.
-        self.rooms.insert(state.room);
-        Flow::Continue
+        if self.rooms.insert(state.room.clone()) {
+            let hub = &self.app.presence;
+            hub.join(self.id, &state.room, &state.client_id, &self.outbox);
+        }
+        match self.app.presence.publish(Some(self.id), state) {
+            Ok(()) => Flow::Continue,
+            Err(err) => self.reject(sink, err.into()).await,
+        }
     }
 
-    async fn on_presence(&self, event: PresenceEvent, sink: &mut Sink) -> Flow {
-        if event.from_session == Some(self.id) || !self.rooms.contains(&event.state.room) {
-            return Flow::Continue;
+    fn leave(&self, room: &str) {
+        if let Err(err) = self.app.presence.leave(self.id, room) {
+            error!(session = self.id, %err, "failed to announce a departure");
         }
-        if self
-            .send(sink, SyncFrame::Presence { state: event.state })
-            .await
-            .is_err()
-        {
-            return Flow::End;
-        }
-        Flow::Continue
     }
 
     /// Reports a rejection. Client errors keep the session open, so a replica can recover by
@@ -471,9 +479,13 @@ impl Session {
         let bytes = frame.encode().map_err(|err| {
             error!(session = self.id, %err, "failed to encode frame");
         })?;
+        self.send_bytes(sink, bytes.into()).await
+    }
+
+    async fn send_bytes(&self, sink: &mut Sink, bytes: Bytes) -> Result<(), ()> {
         match timeout(
             self.app.config.ws_write_timeout,
-            sink.send(Message::Binary(bytes.into())),
+            sink.send(Message::Binary(bytes)),
         )
         .await
         {

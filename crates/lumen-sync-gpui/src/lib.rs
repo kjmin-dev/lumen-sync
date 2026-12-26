@@ -246,6 +246,12 @@ impl SyncStore {
         Ok(())
     }
 
+    /// Leaves a presence room. Its peers are told at once.
+    pub fn leave_room(&mut self, room: &str, cx: &mut Context<Self>) {
+        self.session.leave_room(&self.engine, room);
+        self.sync(cx);
+    }
+
     /// Applies an authoritative page that did not come through [`connect`](Self::connect), for
     /// hosts with a transport of their own.
     pub fn rebase(
