@@ -1,6 +1,6 @@
 {
   "name": "@lumen-sync/core",
-  "version": "0.1.0-alpha.1",
+  "version": "0.1.0-alpha.2",
   "description": "Optimistic mutator store, authoritative rebase state machine, HLC clock, and binary presence room for Lumen Sync.",
   "keywords": [
     "local-first",

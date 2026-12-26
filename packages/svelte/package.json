@@ -1,6 +1,6 @@
 {
   "name": "@lumen-sync/svelte",
-  "version": "0.1.0-alpha.1",
+  "version": "0.1.0-alpha.2",
   "description": "Svelte 5 bindings for Lumen Sync optimistic queries, mutators, and presence.",
   "keywords": [
     "local-first",
