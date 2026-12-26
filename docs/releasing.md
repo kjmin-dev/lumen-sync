@@ -37,9 +37,20 @@ npm can only trust a workflow for a package that exists, so the first version is
    gh workflow run release.yml # the tag, the server binaries, and the GitHub release
    ```
 
-Before the second version:
+The versions after that come from CI:
 
 1. On GitHub, create the environment `npm` with yourself as required reviewer, limited to `main`. Without it, everything merged to `main` is published unasked.
-2. In the settings of each package on npm, add a trusted publisher: GitHub Actions, `kjmin-dev`, `lumen-sync`, `release.yml`, environment `npm`. Allow `npm publish`; by default only staged publishing is allowed. npm drops the entry if nothing is published with it **within two days**, so do this right before a release.
-3. Set the repository variable that turns publishing on: `gh variable set NPM_PUBLISH --body true`.
-4. After that release, set each package's publishing access to _Require two-factor authentication and disallow tokens_.
+2. Have npm trust the workflow. This asks for two-factor authentication, and its page offers to skip that for the next five minutes. npm drops an entry that nothing is published with **within two days**, so do this right before a release:
+
+   ```sh
+   for p in core edge opfs react solid svelte vue; do
+     npm trust github "@lumen-sync/$p" --repo kjmin-dev/lumen-sync --file release.yml \
+       --env npm --allow-publish --yes
+     sleep 2
+   done
+   ```
+
+   `npm trust list <package>` shows the entry, and `npm trust revoke <package> --id <id>` removes it.
+
+3. Turn publishing on: `gh variable set NPM_PUBLISH --body true`.
+4. After the first release from CI, set each package's publishing access to _Require two-factor authentication and disallow tokens_.

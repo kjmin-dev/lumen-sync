@@ -49,14 +49,11 @@ function readPackages() {
 const packages = readPackages();
 const { version } = packages[0].manifest;
 
-/** Changesets that no version includes yet. While in prerelease mode, used ones stay around. */
+/** Changesets that no version includes yet. Prerelease mode moves used ones to `.changeset/pre`. */
 function pendingChangesets() {
-  const pre = join(root, '.changeset/pre.json');
-  const used = new Set(existsSync(pre) ? readJson(pre).changesets : []);
   return readdirSync(join(root, '.changeset'))
     .filter((file) => file.endsWith('.md') && file !== 'README.md')
-    .map((file) => file.slice(0, -'.md'.length))
-    .filter((name) => !used.has(name));
+    .map((file) => file.slice(0, -'.md'.length));
 }
 
 /** Packs a package as it is published, with `workspace:` ranges resolved. */
