@@ -2120,12 +2120,14 @@ name = "lumen-sync-server"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "flate2",
  "futures-util",
  "http",
  "http-body-util",
  "hyper",
  "hyper-util",
  "lumen-sync-core",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

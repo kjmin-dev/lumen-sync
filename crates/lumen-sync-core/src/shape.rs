@@ -57,6 +57,14 @@ impl Shape {
         self.tables.iter().any(|t| t.table == table)
     }
 
+    /// The tables it reads, each once.
+    pub(crate) fn tables(&self) -> Vec<&str> {
+        let mut names: Vec<_> = self.tables.iter().map(|t| t.table.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+
     pub fn matches(&self, table: &str, row_id: &str, fields: &Map<String, Value>) -> bool {
         self.tables.iter().any(|t| {
             t.table == table

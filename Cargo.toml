@@ -15,6 +15,7 @@ lumen-sync-core = { path = "crates/lumen-sync-core" }
 lumen-sync-server = { path = "crates/lumen-sync-server" }
 
 clap = { version = "4.6.7", features = ["derive", "env"] }
+flate2 = "1.1.11"
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 getrandom = "0.4.3"
 # The GPUI that `gpui-kit` 0.9 (and so every `@xds` desktop app) is built on. GPUI types only match

@@ -30,7 +30,7 @@ Browser / Native Replica (@lumen-sync/core)            Authority (lumen-sync-ser
         │ HttpSyncTransport    ◀── POST /v1/sync (one frame per request) ──▶  same frames, no streaming
 ```
 
-The authority engine is synchronous; `lumen-sync-server` runs every engine call on Tokio's blocking pool and publishes each commit that raises `server_version` to all WebSocket sessions, whichever transport carried the push.
+The authority engine is synchronous; `lumen-sync-server` runs every engine call on Tokio's blocking pool, where one connection writes and up to eight read-only ones serve pulls, so a pull never waits for a commit (in-memory databases have a single connection). The server publishes each commit that raises `server_version` to all WebSocket sessions, whichever transport carried the push.
 
 ## 4. `LS` binary frame envelope (version 1)
 
@@ -62,7 +62,7 @@ Every frame begins with an 8-byte header:
 
 ### HTTP binding
 
-`lumen-sync-server` accepts one frame per `POST /v1/sync` (`Content-Type: application/octet-stream`) and answers with one frame (`push` → `pushAck`, `pullRequest` → `pullDelta`, `ping` → `pong`, `presence` → the same `presence`, also fanned out to WebSocket sessions in the room). Rejections are JSON `{code, message}`:
+`lumen-sync-server` accepts one frame per `POST /v1/sync` (`Content-Type: application/octet-stream`) and answers with one frame, gzipped when the caller accepts that and the frame is at least 1 KiB (`push` → `pushAck`, `pullRequest` → `pullDelta`, `ping` → `pong`, `presence` → the same `presence`, also fanned out to WebSocket sessions in the room). Rejections are JSON `{code, message}`:
 
 | Status | `code`                                                                                                       |
 | ------ | ------------------------------------------------------------------------------------------------------------ |
@@ -117,7 +117,7 @@ A rejected push changes nothing: no rows, watermark, version, or authority clock
 3. A row is deleted when it has a tombstone and no upsert newer than it.
 4. Rule 1–3 depend only on the set of accepted operations, never on arrival order; `sync_meta.server_version` advances only when a row's stored state actually changes.
 5. Push validation: every mutation's `clientId` equals the frame's, `mutationId` starts at 1, ids at or below the watermark are skipped as retries, and the next new id must be exactly `watermark + 1`. A push that breaks one of these rules is refused whole. A mutation that is itself invalid (empty or oversized names, too many fields, a value that is oversized or no JSON scalar) is consumed instead, like one a policy rejects (§8): it changes no row, the watermark passes it, and the receipt reports it as `invalid mutation: …`. Refusing its push would leave it at the head of the client's queue for good.
-6. `PRAGMA user_version` records the schema (`SCHEMA_VERSION = 3`). Schema 1 and 2 databases are migrated in place at open. The migration from 1 generates an authority id and stamps every existing row with the migration time as its commit time, so existing tombstones get a full retention period. Databases with any other version, or unversioned legacy tables, are refused at open rather than reinterpreted.
+6. `PRAGMA user_version` records the schema (`SCHEMA_VERSION = 4`). Schema 1 to 3 databases are migrated in place at open. The migration from 1 generates an authority id and stamps every existing row with the migration time as its commit time, so existing tombstones get a full retention period. Databases with any other version, or unversioned legacy tables, are refused at open rather than reinterpreted.
 7. A tombstone has two jobs. It rejects older upserts (rule 1), and it tells replicas that pull from before the delete that the row is gone. By default tombstones are kept for the life of the database. A deleted row costs one small `sync_rows` entry: `data_json` is `{}` and only its clocks remain.
 
 ### Durability
@@ -136,7 +136,7 @@ Durable Objects and D1 confirm a write only after it is stored durably.
 Both jobs of a purged tombstone are replaced:
 
 1. **Writes older than the purge.** The authority treats a row it holds no record of as deleted at the purge floor. An upsert at or below the floor to such a row is ignored, with no version bump. This is the same rule as rule 1, applied to a tombstone that is no longer stored. Its effect matches the `gc_grace` rule of Cassandra-style stores: a replica offline longer than the retention period has any older write to a row the authority no longer holds discarded, including a new row whose HLC is older than the floor. The write's mutation id is still accepted, and the replica converges on the authority's state.
-2. **Replicas behind the horizon.** A replica whose pull cursor is below `compactedThrough` may have missed deletes that no longer exist as records. When a page shows a horizon that has passed the replica's cursor and that the replica has not seen yet, the replica restarts its pull from version 0 and rebuilds its base (a `compacted` resync, §6). Pages from version 0 never need tombstones: a fresh base holds only visible rows.
+2. **Replicas behind the horizon.** A replica whose pull cursor is below `compactedThrough` may have missed deletes that no longer exist as records. When a page shows a horizon that has passed the replica's cursor and that the replica has not seen yet, the replica restarts its pull from version 0 and rebuilds its base (a `compacted` resync, §6). Pages from version 0 never need tombstones, because a fresh base holds only visible rows, and `lumen-sync-server` leaves them out.
 
 Pick a retention period longer than the longest offline period whose writes must survive.
 
@@ -280,6 +280,8 @@ An incremental page must also tell a replica to drop rows that no longer match. 
 
 - **Shape.** Sent for every changed row of a subscribed table that does not match, unless the row was created after the replica's cursor (`sync_rows.first_version`): the replica cannot hold that one.
 - **Permissions.** The id of a row someone was never allowed to see must not reach them. Each write that shrinks a row's audience, deletes included, records the scopes that lost it and the version (`sync_rows.left_json`). A page includes the removal only for a principal holding one of those scopes, and only if that happened after its cursor.
+
+On `lumen-sync-server` a page reads only the tables of the shape, each through its own index, and skips tombstones of rows created after the replica's cursor (`sync_rows.first_version`), which the replica cannot hold. Databases migrated from schema 3 keep sending the tombstones of older rows, whose creation version may not be exact (`sync_meta.tracked_from`).
 
 A page scans up to `--max-pull-records` rows. When all of them are hidden the scan goes on for up to 16 pages (one on D1), so a page can be partial and empty. The replica pulls on from its `serverVersion`.
 
