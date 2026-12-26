@@ -55,7 +55,7 @@ run = [
 description = "Run TypeScript replicas (Node and headless Chromium) against lumen-sync-server and @lumen-sync/edge"
 depends = ["install"]
 run = [
-  "cargo build -p lumen-sync-server",
+  "cargo build -p lumen-sync-server --bins --examples",
   "pnpm --filter @lumen-sync/core --filter @lumen-sync/opfs --filter @lumen-sync/edge run build",
   "pnpm --filter @lumen-sync/opfs exec playwright install --only-shell chromium",
   "pnpm exec vitest run --config vitest.e2e.config.ts",
