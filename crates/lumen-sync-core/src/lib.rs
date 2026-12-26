@@ -1,19 +1,33 @@
+mod policy;
+mod shape;
+
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use thiserror::Error;
 
+pub use crate::policy::{Audience, Decision, Policy, Principal, Rejection, Write};
+use crate::policy::{Candidate, Departures, View, Visibility, bounded_reason, run_hook};
+pub use crate::shape::{Condition, MAX_SHAPE_BYTES, Op, Shape, TableShape};
+
 pub const FRAME_MAGIC: [u8; 2] = *b"LS";
 pub const FRAME_VERSION: u8 = 1;
 pub const FRAME_HEADER_LEN: usize = 8;
 
-/// `PRAGMA user_version` written by [`SqliteAuthorityEngine`]. Schema 1 databases are migrated in
-/// place; any other version is refused instead of being reinterpreted.
-pub const SCHEMA_VERSION: i64 = 2;
+/// `PRAGMA user_version` written by [`SqliteAuthorityEngine`]. Schema 1 and 2 databases are
+/// migrated in place; any other version is refused instead of being reinterpreted.
+pub const SCHEMA_VERSION: i64 = 3;
+
+/// Rejections remembered per client, so a retry whose first answer was lost reports them again.
+const MAX_STORED_REJECTIONS: usize = 256;
+
+/// Pages of rows one pull may scan while none of them is visible to the replica.
+const MAX_HIDDEN_SCANS: usize = 16;
 
 #[derive(Debug, Error)]
 pub enum SyncError {
@@ -50,6 +64,12 @@ pub enum SyncError {
         "push addressed to authority `{expected}`, but this is authority `{actual}`; the replica must resynchronize"
     )]
     AuthorityMismatch { expected: String, actual: String },
+    #[error("client `{client_id}` belongs to another identity")]
+    ClientForbidden { client_id: String },
+    #[error("invalid shape: {0}")]
+    InvalidShape(String),
+    #[error("policy failed: {0}")]
+    Policy(String),
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("json error: {0}")]
@@ -70,6 +90,9 @@ impl SyncError {
             Self::LimitExceeded(_) => "limit_exceeded",
             Self::VersionAhead { .. } => "version_ahead",
             Self::AuthorityMismatch { .. } => "authority_mismatch",
+            Self::ClientForbidden { .. } => "client_forbidden",
+            Self::InvalidShape(_) => "invalid_shape",
+            Self::Policy(_) => "policy_failed",
             Self::Sqlite(_) => "storage",
             Self::Json(_) => "invalid_json",
         }
@@ -210,6 +233,8 @@ pub struct PushReceipt {
     pub last_mutation_id: u64,
     pub applied_count: u32,
     pub deduplicated_count: u32,
+    /// Mutations of this push the policy refused, now or on an earlier attempt.
+    pub rejections: Vec<Rejection>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -243,6 +268,8 @@ pub enum SyncFrame {
     PullRequest {
         since_version: u64,
         client_id: String,
+        /// The rows to sync; `None` for every row the caller may read.
+        shape: Option<Shape>,
     },
     /// One page of authoritative rows. `server_version` is the version the replica has caught up
     /// to after applying `records`; when `has_more` is set the replica must keep pulling from it
@@ -256,6 +283,9 @@ pub enum SyncFrame {
         authority_id: String,
         /// Every tombstone at or below this version may have been purged (`docs/design.md` §5).
         compacted_through: u64,
+        /// Identifies the set of rows the page was filtered to (empty: unfiltered). A replica
+        /// that sees it change must rebuild its base (`docs/design.md` §8).
+        view_id: String,
     },
     Presence {
         state: PresenceState,
@@ -367,6 +397,11 @@ impl RowState {
                 ..RowClocks::default()
             },
         }
+    }
+
+    /// The fields a reader sees, or `None` when the row is deleted or was never written.
+    fn visible(&self) -> Option<&Map<String, Value>> {
+        (self.clocks.upserted.is_some() && !self.is_deleted()).then_some(&self.data)
     }
 
     fn is_deleted(&self) -> bool {
@@ -554,6 +589,8 @@ pub struct PullPage {
     pub authority_id: String,
     /// Tombstones at or below this version may have been purged.
     pub compacted_through: u64,
+    /// Identifies the set of rows the page was filtered to; empty when unfiltered.
+    pub view_id: String,
 }
 
 impl From<PullPage> for SyncFrame {
@@ -565,6 +602,7 @@ impl From<PullPage> for SyncFrame {
             has_more: page.has_more,
             authority_id: page.authority_id,
             compacted_through: page.compacted_through,
+            view_id: page.view_id,
         }
     }
 }
@@ -586,6 +624,7 @@ pub struct SqliteAuthorityEngine {
     max_drift_ms: u64,
     limits: PushLimits,
     authority_id: String,
+    policy: Option<Arc<dyn Policy>>,
 }
 
 impl SqliteAuthorityEngine {
@@ -617,6 +656,7 @@ impl SqliteAuthorityEngine {
             max_drift_ms,
             limits: PushLimits::default(),
             authority_id,
+            policy: None,
         })
     }
 
@@ -733,6 +773,13 @@ impl SqliteAuthorityEngine {
         self
     }
 
+    /// Installs mutator hooks and read authorization. Without one, every caller may write and
+    /// read everything.
+    pub fn with_policy(mut self, policy: Arc<dyn Policy>) -> Self {
+        self.policy = Some(policy);
+        self
+    }
+
     pub const fn limits(&self) -> &PushLimits {
         &self.limits
     }
@@ -766,6 +813,21 @@ impl SqliteAuthorityEngine {
         Ok(v.unwrap_or(0) as u64)
     }
 
+    /// [`apply_push_as`](Self::apply_push_as) for an anonymous caller.
+    pub fn apply_push(
+        &mut self,
+        client_id: &str,
+        mutations: &[MutationEnvelope],
+        physical_now_ms: u64,
+    ) -> Result<PushReceipt, SyncError> {
+        self.apply_push_as(
+            &Principal::anonymous(),
+            client_id,
+            mutations,
+            physical_now_ms,
+        )
+    }
+
     /// Applies a batch of client mutations atomically, enforcing contiguous per-client idempotency
     /// watermarks and field-level HLC Last-Write-Wins merging.
     ///
@@ -773,43 +835,61 @@ impl SqliteAuthorityEngine {
     /// must carry exactly `watermark + 1`; a gap rejects the whole batch with
     /// [`SyncError::MutationGap`]. Any error rolls back every row, watermark, version, and clock
     /// change made by the batch.
-    pub fn apply_push(
+    ///
+    /// A mutation the [`Policy`] rejects is consumed: it changes no row but advances the
+    /// watermark, so the replica retires it and the mutations queued behind it go through. The
+    /// first identified principal to push for a client id owns it from then on.
+    pub fn apply_push_as(
         &mut self,
+        principal: &Principal,
         client_id: &str,
         mutations: &[MutationEnvelope],
         physical_now_ms: u64,
     ) -> Result<PushReceipt, SyncError> {
         validate_push(client_id, mutations, &self.limits)?;
 
+        let policy = self.policy.clone();
         let tx = self.conn.transaction()?;
-        let initial_watermark = read_watermark(&tx, client_id)?;
+        let mut client = read_client(&tx, client_id)?;
+        client.check_owner(principal, client_id)?;
+        let claimed = client.subject.is_none() && principal.subject.is_some();
+        client.subject.clone_from(&principal.subject);
+        let initial_watermark = client.watermark;
         let initial_version = read_version(&tx)?;
         let (_, purge_floor) = read_compaction(&tx)?;
-        let mut last_seen = initial_watermark;
         let mut server_version = initial_version;
         let mut clock = self.clock.clone();
         let mut applied_count = 0_u32;
         let mut deduplicated_count = 0_u32;
+        let mut rejections = Vec::new();
 
         for m in mutations {
-            if m.mutation_id <= last_seen {
+            if m.mutation_id <= client.watermark {
                 deduplicated_count += 1;
+                if m.mutation_id <= initial_watermark {
+                    let earlier = client
+                        .rejections
+                        .iter()
+                        .find(|r| r.mutation_id == m.mutation_id);
+                    rejections.extend(earlier.cloned());
+                }
                 continue;
             }
-            if m.mutation_id != last_seen + 1 {
+            if m.mutation_id != client.watermark + 1 {
                 return Err(SyncError::MutationGap {
                     client_id: client_id.to_owned(),
-                    expected: last_seen + 1,
+                    expected: client.watermark + 1,
                     received: m.mutation_id,
                 });
             }
             clock = clock.observe_remote(&m.hlc, physical_now_ms, self.max_drift_ms)?;
+            client.watermark = m.mutation_id;
 
             let mut row = read_row(&tx, &m.table, &m.row_id)?
-                .unwrap_or_else(|| RowState::absent(purge_floor.as_ref()));
-            let changed = match &m.patch {
-                None => row.apply_delete(&m.hlc),
-                Some(Value::Object(fields)) => row.apply_upsert(fields, &m.hlc),
+                .unwrap_or_else(|| StoredRow::absent(purge_floor.as_ref()));
+            let patch = match &m.patch {
+                None => None,
+                Some(Value::Object(fields)) => Some(fields),
                 Some(_) => {
                     return Err(SyncError::InvalidPush(format!(
                         "mutation {}: patch must be a JSON object or null",
@@ -817,28 +897,60 @@ impl SqliteAuthorityEngine {
                     )));
                 }
             };
+            let decision = policy.as_deref().map_or(Ok(Decision::Accept), |policy| {
+                let write = Write {
+                    table: &m.table,
+                    row_id: &m.row_id,
+                    patch,
+                    current: row.state.visible(),
+                };
+                run_hook(|| policy.authorize(principal, &write))
+            })?;
+            let rewritten;
+            let patch = match decision {
+                Decision::Accept => patch,
+                Decision::Rewrite(patch) => {
+                    if patch
+                        .iter()
+                        .flat_map(Map::values)
+                        .any(|value| !shape::is_scalar(value))
+                    {
+                        return Err(SyncError::Policy(
+                            "a rewritten patch holds a non-scalar value".to_owned(),
+                        ));
+                    }
+                    rewritten = patch;
+                    rewritten.as_ref()
+                }
+                Decision::Reject(reason) => {
+                    let rejection = Rejection {
+                        mutation_id: m.mutation_id,
+                        table: m.table.clone(),
+                        row_id: m.row_id.clone(),
+                        reason: bounded_reason(reason),
+                    };
+                    client.rejections.push(rejection.clone());
+                    rejections.push(rejection);
+                    continue;
+                }
+            };
+
+            let before = row.audience(policy.as_deref(), m)?;
+            let changed = match patch {
+                None => row.state.apply_delete(&m.hlc),
+                Some(fields) => row.state.apply_upsert(fields, &m.hlc),
+            };
             if changed {
                 server_version += 1;
-                write_row(
-                    &tx,
-                    &m.table,
-                    &m.row_id,
-                    server_version,
-                    physical_now_ms,
-                    &row,
-                )?;
+                let after = row.audience(policy.as_deref(), m)?;
+                row.left.record(before, after.as_ref(), server_version);
+                write_row(&tx, m, server_version, physical_now_ms, &row)?;
             }
-
-            last_seen = m.mutation_id;
             applied_count += 1;
         }
 
-        if last_seen != initial_watermark {
-            tx.execute(
-                "INSERT INTO client_watermarks (client_id, last_mutation_id) VALUES (?1, ?2)
-                 ON CONFLICT(client_id) DO UPDATE SET last_mutation_id = excluded.last_mutation_id",
-                params![client_id, last_seen as i64],
-            )?;
+        if client.watermark != initial_watermark || claimed {
+            write_client(&tx, client_id, &client)?;
         }
         if server_version != initial_version {
             tx.execute(
@@ -851,29 +963,59 @@ impl SqliteAuthorityEngine {
 
         Ok(PushReceipt {
             server_version,
-            last_mutation_id: last_seen,
+            last_mutation_id: client.watermark,
             applied_count,
             deduplicated_count,
+            rejections,
         })
     }
 
-    /// Every row changed after `since_version`, unpaged. Prefer [`Self::pull`] for serving
-    /// replicas.
+    /// Every row changed after `since_version`, unpaged and unfiltered: the policy does not
+    /// apply. Use [`Self::pull_as`] for serving replicas.
     pub fn pull_since(&self, since_version: u64) -> Result<Vec<DeltaRecord>, SyncError> {
-        read_records(&self.conn, since_version, None)
+        let rows = read_rows(&self.conn, since_version, None)?;
+        Ok(rows.into_iter().map(|row| row.record).collect())
     }
 
-    /// Reads one page of at most `limit` rows changed after `since_version`, together with the
-    /// version and the client's watermark, inside one read transaction.
-    ///
-    /// Every row holds a distinct `server_version` (each changed row takes the next version and
-    /// overwrites its previous one), so cutting a page after any record never splits a version.
+    /// [`pull_as`](Self::pull_as) for an anonymous caller that wants every row.
     pub fn pull(
         &self,
         client_id: &str,
         since_version: u64,
         limit: usize,
     ) -> Result<PullPage, SyncError> {
+        self.pull_as(
+            &Principal::anonymous(),
+            client_id,
+            since_version,
+            None,
+            limit,
+        )
+    }
+
+    /// Reads one page of at most `limit` rows changed after `since_version`, together with the
+    /// version and the client's watermark, inside one read transaction.
+    ///
+    /// Only rows `principal` may read and `shape` selects are included. A row that stopped being
+    /// one of them since `since_version` is included as deleted, without data.
+    ///
+    /// Every row holds a distinct `server_version` (each changed row takes the next version and
+    /// overwrites its previous one), so cutting a page after any record never splits a version. A
+    /// page can be partial and hold no records when everything it scanned was hidden.
+    pub fn pull_as(
+        &self,
+        principal: &Principal,
+        client_id: &str,
+        since_version: u64,
+        shape: Option<&Shape>,
+        limit: usize,
+    ) -> Result<PullPage, SyncError> {
+        if let Some(shape) = shape {
+            shape.validate(&self.limits)?;
+        }
+        let view = View::new(self.policy.as_deref(), principal, shape)?;
+        let view_id = view.id()?;
+
         let tx = self.conn.unchecked_transaction()?;
         let current = read_version(&tx)?;
         if since_version > current {
@@ -882,35 +1024,131 @@ impl SqliteAuthorityEngine {
                 server_version: current,
             });
         }
-        let last_mutation_id = read_watermark(&tx, client_id)?;
+        let client = read_client(&tx, client_id)?;
+        client.check_owner(principal, client_id)?;
         let (compacted_through, _) = read_compaction(&tx)?;
         let limit = limit.max(1);
-        let mut records = read_records(&tx, since_version, Some(limit + 1))?;
-        let has_more = records.len() > limit;
-        records.truncate(limit);
-        let server_version = match records.last() {
-            Some(last) if has_more => last.server_version,
-            _ => current,
-        };
+        let mut server_version = since_version;
+        let mut has_more = true;
+        let mut records = Vec::new();
+        for _ in 0..MAX_HIDDEN_SCANS {
+            let mut rows = read_rows(&tx, server_version, Some(limit + 1))?;
+            has_more = rows.len() > limit;
+            rows.truncate(limit);
+            server_version = match rows.last() {
+                Some(last) if has_more => last.record.server_version,
+                _ => current,
+            };
+            for row in rows {
+                match view.judge(&row.candidate(), since_version)? {
+                    Visibility::Row => records.push(row.record),
+                    Visibility::Removed => records.push(DeltaRecord {
+                        deleted: true,
+                        data: Value::Object(Map::new()),
+                        ..row.record
+                    }),
+                    Visibility::Hidden => {}
+                }
+            }
+            if !has_more || !records.is_empty() {
+                break;
+            }
+        }
         tx.finish()?;
         Ok(PullPage {
             server_version,
-            last_mutation_id,
+            last_mutation_id: client.watermark,
             records,
             has_more,
             authority_id: self.authority_id.clone(),
             compacted_through,
+            view_id,
         })
     }
 }
 
-fn read_records(
+/// What the authority keeps per client id.
+#[derive(Debug, Default)]
+struct Client {
+    watermark: u64,
+    /// The identity that owns the client id; `None` until an identified principal pushes for it.
+    subject: Option<String>,
+    /// Newest last, at most [`MAX_STORED_REJECTIONS`].
+    rejections: Vec<Rejection>,
+}
+
+impl Client {
+    /// Mutation ids are a client's private sequence: anyone able to push for another's client id
+    /// could make the authority discard its next writes as retries.
+    fn check_owner(&self, principal: &Principal, client_id: &str) -> Result<(), SyncError> {
+        if self.subject.is_some() && self.subject != principal.subject {
+            return Err(SyncError::ClientForbidden {
+                client_id: client_id.to_owned(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// A row with what decides its visibility.
+struct ScannedRow {
+    record: DeltaRecord,
+    first_version: u64,
+    left: Departures,
+}
+
+impl ScannedRow {
+    fn candidate(&self) -> Candidate<'_> {
+        static EMPTY: std::sync::LazyLock<Map<String, Value>> = std::sync::LazyLock::new(Map::new);
+        Candidate {
+            table: &self.record.table,
+            row_id: &self.record.row_id,
+            deleted: self.record.deleted,
+            fields: self.record.data.as_object().unwrap_or(&EMPTY),
+            first_version: self.first_version,
+            left: &self.left,
+        }
+    }
+}
+
+/// A row as the authority stores it.
+struct StoredRow {
+    state: RowState,
+    /// Version that created the row; `None` before its first write.
+    first_version: Option<u64>,
+    left: Departures,
+}
+
+impl StoredRow {
+    fn absent(purge_floor: Option<&Hlc>) -> Self {
+        Self {
+            state: RowState::absent(purge_floor),
+            first_version: None,
+            left: Departures::default(),
+        }
+    }
+
+    /// Who can read the row now; `None` when nobody can, or no policy asks.
+    fn audience(
+        &self,
+        policy: Option<&dyn Policy>,
+        m: &MutationEnvelope,
+    ) -> Result<Option<Audience>, SyncError> {
+        policy
+            .zip(self.state.visible())
+            .map(|(policy, fields)| run_hook(|| policy.audience(&m.table, &m.row_id, fields)))
+            .transpose()
+    }
+}
+
+fn read_rows(
     conn: &Connection,
     since_version: u64,
     limit: Option<usize>,
-) -> Result<Vec<DeltaRecord>, SyncError> {
+) -> Result<Vec<ScannedRow>, SyncError> {
     let mut stmt = conn.prepare_cached(
-        "SELECT server_version, table_name, row_id, deleted, data_json, clocks_json
+        "SELECT server_version, table_name, row_id, deleted, data_json, clocks_json,
+                first_version, left_json
          FROM sync_rows
          WHERE server_version > ?1
          ORDER BY server_version ASC
@@ -926,12 +1164,23 @@ fn read_records(
             r.get::<_, i64>(3)? != 0,
             r.get::<_, String>(4)?,
             r.get::<_, String>(5)?,
+            r.get::<_, i64>(6)? as u64,
+            r.get::<_, Option<String>>(7)?,
         ))
     })?;
 
     let mut out = Vec::new();
     for row in rows {
-        let (server_version, table, row_id, deleted, data_json, clocks_json) = row?;
+        let (
+            server_version,
+            table,
+            row_id,
+            deleted,
+            data_json,
+            clocks_json,
+            first_version,
+            left_json,
+        ) = row?;
         let clocks: RowClocks = parse_stored(&table, &row_id, &clocks_json)?;
         let state = RowState {
             data: Map::new(),
@@ -942,20 +1191,26 @@ fn read_records(
             .cloned()
             .ok_or_else(|| SyncError::CorruptRow(format!("{table}/{row_id} has no clock")))?;
         let data = parse_stored(&table, &row_id, &data_json)?;
-        out.push(DeltaRecord {
-            server_version,
-            table,
-            row_id,
-            hlc,
-            deleted,
-            data,
+        let left = parse_departures(&table, &row_id, left_json.as_deref())?;
+        out.push(ScannedRow {
+            record: DeltaRecord {
+                server_version,
+                table,
+                row_id,
+                hlc,
+                deleted,
+                data,
+            },
+            first_version,
+            left,
         });
     }
     Ok(out)
 }
 
-/// Schema 2 layout. `committed_ms` and the partial tombstone index serve
-/// [`SqliteAuthorityEngine::compact_tombstones`].
+/// Schema 3 layout. `committed_ms` and the partial tombstone index serve
+/// [`SqliteAuthorityEngine::compact_tombstones`]; `first_version` and `left_json` decide who is
+/// told that a row is gone (`docs/design.md` §8).
 const CREATE_SCHEMA: &str = "
     CREATE TABLE sync_meta (
         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -969,7 +1224,9 @@ const CREATE_SCHEMA: &str = "
 
     CREATE TABLE client_watermarks (
         client_id TEXT PRIMARY KEY,
-        last_mutation_id INTEGER NOT NULL
+        last_mutation_id INTEGER NOT NULL,
+        subject TEXT,
+        rejections_json TEXT
     );
 
     CREATE TABLE sync_rows (
@@ -980,6 +1237,8 @@ const CREATE_SCHEMA: &str = "
         data_json TEXT NOT NULL,
         clocks_json TEXT NOT NULL,
         committed_ms INTEGER NOT NULL,
+        first_version INTEGER NOT NULL,
+        left_json TEXT,
         PRIMARY KEY (table_name, row_id)
     );
 
@@ -998,14 +1257,27 @@ const MIGRATE_1_TO_2: &str = "
     UPDATE sync_rows SET committed_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER);
     CREATE INDEX idx_sync_rows_tombstones ON sync_rows(committed_ms) WHERE deleted = 1;";
 
+/// Schema 2 → 3: client ownership, stored rejections, and row visibility history. Every filtered
+/// view starts from an empty base after the migration, so a row can only be held by a replica that
+/// received it at its current version or later.
+const MIGRATE_2_TO_3: &str = "
+    ALTER TABLE client_watermarks ADD COLUMN subject TEXT;
+    ALTER TABLE client_watermarks ADD COLUMN rejections_json TEXT;
+    ALTER TABLE sync_rows ADD COLUMN first_version INTEGER NOT NULL DEFAULT 0;
+    UPDATE sync_rows SET first_version = server_version;
+    ALTER TABLE sync_rows ADD COLUMN left_json TEXT;";
+
 fn init_schema(conn: &mut Connection) -> Result<(), SyncError> {
     conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
     let tx = conn.transaction()?;
     let found: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
     match found {
         SCHEMA_VERSION => {}
-        1 => {
-            tx.execute_batch(MIGRATE_1_TO_2)?;
+        1 | 2 => {
+            if found == 1 {
+                tx.execute_batch(MIGRATE_1_TO_2)?;
+            }
+            tx.execute_batch(MIGRATE_2_TO_3)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         0 => {
@@ -1047,15 +1319,63 @@ fn parse_stored<T: serde::de::DeserializeOwned>(
         .map_err(|err| SyncError::CorruptRow(format!("{table}/{row_id}: {err}")))
 }
 
-fn read_watermark(tx: &Transaction<'_>, client_id: &str) -> Result<u64, SyncError> {
-    let v: Option<i64> = tx
+fn parse_departures(
+    table: &str,
+    row_id: &str,
+    json: Option<&str>,
+) -> Result<Departures, SyncError> {
+    json.map_or_else(
+        || Ok(Departures::default()),
+        |json| parse_stored(table, row_id, json),
+    )
+}
+
+fn read_client(tx: &Transaction<'_>, client_id: &str) -> Result<Client, SyncError> {
+    let stored: Option<(i64, Option<String>, Option<String>)> = tx
         .query_row(
-            "SELECT last_mutation_id FROM client_watermarks WHERE client_id = ?1",
+            "SELECT last_mutation_id, subject, rejections_json FROM client_watermarks
+             WHERE client_id = ?1",
             params![client_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    Ok(v.unwrap_or(0) as u64)
+    let Some((watermark, subject, rejections)) = stored else {
+        return Ok(Client::default());
+    };
+    let rejections = rejections
+        .map(|json| parse_stored("client_watermarks", client_id, &json))
+        .transpose()?;
+    Ok(Client {
+        watermark: watermark as u64,
+        subject,
+        rejections: rejections.unwrap_or_default(),
+    })
+}
+
+fn write_client(tx: &Transaction<'_>, client_id: &str, client: &Client) -> Result<(), SyncError> {
+    let kept = client
+        .rejections
+        .len()
+        .saturating_sub(MAX_STORED_REJECTIONS);
+    let rejections = match &client.rejections[kept..] {
+        [] => None,
+        rejections => Some(serde_json::to_string(rejections)?),
+    };
+    tx.execute(
+        "INSERT INTO client_watermarks (client_id, last_mutation_id, subject, rejections_json)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(client_id) DO UPDATE SET
+             last_mutation_id = excluded.last_mutation_id,
+             subject = excluded.subject,
+             rejections_json = excluded.rejections_json",
+        params![
+            client_id,
+            client.watermark as i64,
+            client.subject,
+            rejections
+        ],
+    )?;
+    Ok(())
 }
 
 fn read_version(tx: &Transaction<'_>) -> Result<u64, SyncError> {
@@ -1084,15 +1404,16 @@ fn read_row(
     tx: &Transaction<'_>,
     table: &str,
     row_id: &str,
-) -> Result<Option<RowState>, SyncError> {
-    let stored: Option<(String, String)> = tx
+) -> Result<Option<StoredRow>, SyncError> {
+    let stored: Option<(String, String, i64, Option<String>)> = tx
         .query_row(
-            "SELECT data_json, clocks_json FROM sync_rows WHERE table_name = ?1 AND row_id = ?2",
+            "SELECT data_json, clocks_json, first_version, left_json FROM sync_rows
+             WHERE table_name = ?1 AND row_id = ?2",
             params![table, row_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    let Some((data_json, clocks_json)) = stored else {
+    let Some((data_json, clocks_json, first_version, left_json)) = stored else {
         return Ok(None);
     };
     let Value::Object(data) = parse_stored(table, row_id, &data_json)? else {
@@ -1100,38 +1421,48 @@ fn read_row(
             "{table}/{row_id} data is not an object"
         )));
     };
-    Ok(Some(RowState {
-        data,
-        clocks: parse_stored(table, row_id, &clocks_json)?,
+    Ok(Some(StoredRow {
+        state: RowState {
+            data,
+            clocks: parse_stored(table, row_id, &clocks_json)?,
+        },
+        first_version: Some(first_version as u64),
+        left: parse_departures(table, row_id, left_json.as_deref())?,
     }))
 }
 
 fn write_row(
     tx: &Transaction<'_>,
-    table: &str,
-    row_id: &str,
+    m: &MutationEnvelope,
     server_version: u64,
     committed_ms: u64,
-    row: &RowState,
+    row: &StoredRow,
 ) -> Result<(), SyncError> {
+    let left = (!row.left.is_empty())
+        .then(|| serde_json::to_string(&row.left))
+        .transpose()?;
     tx.execute(
         "INSERT INTO sync_rows
-             (table_name, row_id, server_version, deleted, data_json, clocks_json, committed_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             (table_name, row_id, server_version, deleted, data_json, clocks_json, committed_ms,
+              first_version, left_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT(table_name, row_id) DO UPDATE SET
              server_version = excluded.server_version,
              deleted = excluded.deleted,
              data_json = excluded.data_json,
              clocks_json = excluded.clocks_json,
-             committed_ms = excluded.committed_ms",
+             committed_ms = excluded.committed_ms,
+             left_json = excluded.left_json",
         params![
-            table,
-            row_id,
+            m.table,
+            m.row_id,
             server_version as i64,
-            i64::from(row.is_deleted()),
-            serde_json::to_string(&row.data)?,
-            serde_json::to_string(&row.clocks)?,
+            i64::from(row.state.is_deleted()),
+            serde_json::to_string(&row.state.data)?,
+            serde_json::to_string(&row.state.clocks)?,
             i64::try_from(committed_ms).unwrap_or(i64::MAX),
+            row.first_version.unwrap_or(server_version) as i64,
+            left,
         ],
     )?;
     Ok(())
@@ -1271,13 +1602,15 @@ mod tests {
             has_more: false,
             authority_id: "a1".to_owned(),
             compacted_through: 1,
+            view_id: String::new(),
         })
         .expect("json");
         assert_eq!(
             pull,
             json!({
                 "kind": "pullDelta", "serverVersion": 3, "lastMutationId": 2, "records": [],
-                "hasMore": false, "authorityId": "a1", "compactedThrough": 1
+                "hasMore": false, "authorityId": "a1", "compactedThrough": 1,
+                "viewId": ""
             })
         );
     }
@@ -1727,6 +2060,7 @@ mod tests {
                 has_more: false,
                 authority_id: engine.authority_id().to_owned(),
                 compacted_through: 0,
+                view_id: String::new(),
             }
         );
         let exact = engine.pull("c1", 5, 3).expect("exact fit");

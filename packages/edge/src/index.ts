@@ -11,11 +11,13 @@ export {
 export {
   applyCorsHeaders,
   authorized,
+  bearerToken,
   corsAllowOrigin,
   DEFAULT_EDGE_CONFIG,
   DEFAULT_PUSH_LIMITS,
   type EdgeConfig,
   type EdgeEnv,
+  guardOrigin,
   guardRequest,
   handlePreflight,
   offeredProtocols,
@@ -23,6 +25,7 @@ export {
   type PushLimits,
   readBinaryRequestBody,
   resolveConfig,
+  unauthorizedError,
   validateConfig,
 } from './config.js';
 export { EdgeSyncCoordinator, type WsSessionAttachment } from './coordinator.js';
@@ -53,6 +56,14 @@ export {
   validatePresence,
   validatePush,
 } from './lww.js';
+export {
+  ANONYMOUS,
+  type Decision,
+  MAX_SHAPE_BYTES,
+  type PolicyWrite,
+  type Principal,
+  type SyncPolicy,
+} from './policy.js';
 export {
   createD1Handler,
   createEdgeHandler,

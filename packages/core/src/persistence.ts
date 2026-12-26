@@ -75,6 +75,8 @@ export function applyReplicaChanges(
     ackedMutationId: meta.ackedMutationId,
     nextMutationId: meta.nextMutationId,
     clock: meta.clock,
+    shape: meta.shape,
+    viewId: meta.viewId,
     rows: [...rows.values()],
     pending: [...pending.values()].toSorted((a, b) => a.mutationId - b.mutationId),
   };

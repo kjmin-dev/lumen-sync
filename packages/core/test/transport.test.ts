@@ -39,7 +39,13 @@ describe('HttpSyncTransport', () => {
         return Promise.resolve(
           respond({
             kind: 'pushAck',
-            receipt: { serverVersion: 1, lastMutationId: 1, appliedCount: 1, deduplicatedCount: 0 },
+            receipt: {
+              serverVersion: 1,
+              lastMutationId: 1,
+              appliedCount: 1,
+              deduplicatedCount: 0,
+              rejections: [],
+            },
           }),
         );
       }
@@ -52,6 +58,7 @@ describe('HttpSyncTransport', () => {
           hasMore: false,
           authorityId: 'auth-1',
           compactedThrough: 0,
+          viewId: '',
         }),
       );
     };
@@ -67,6 +74,7 @@ describe('HttpSyncTransport', () => {
       hasMore: false,
       authorityId: 'auth-1',
       compactedThrough: 0,
+      viewId: '',
     });
     expect(seen.map((s) => s.url)).toEqual([
       'http://authority.test/v1/sync',
@@ -78,7 +86,12 @@ describe('HttpSyncTransport', () => {
       mutations: [m],
       authorityId: 'auth-1',
     });
-    expect(seen[1]?.frame).toEqual({ kind: 'pullRequest', clientId: 'c1', sinceVersion: 0 });
+    expect(seen[1]?.frame).toEqual({
+      kind: 'pullRequest',
+      clientId: 'c1',
+      sinceVersion: 0,
+      shape: null,
+    });
   });
 
   it('surfaces authority error codes as SyncHttpError', async () => {
@@ -132,6 +145,7 @@ describe('syncOnce', () => {
           lastMutationId: 1,
           appliedCount: 1,
           deduplicatedCount: 0,
+          rejections: [],
         });
       },
       pull(clientId, sinceVersion): Promise<PullBundle> {
@@ -179,6 +193,7 @@ describe('syncOnce', () => {
           lastMutationId: last,
           appliedCount: mutations.length,
           deduplicatedCount: 1,
+          rejections: [],
         });
       },
       pull(_clientId, sinceVersion) {
@@ -204,6 +219,7 @@ describe('syncOnce', () => {
       lastMutationId: 5,
       appliedCount: 5,
       deduplicatedCount: 3,
+      rejections: [],
     });
     expect(pulls).toEqual([0, 2, 4]);
     // Partial pages report the watermark, yet nothing is retired until the last page.

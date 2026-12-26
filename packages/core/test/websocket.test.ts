@@ -4,6 +4,7 @@ import {
   encodeFrame,
   type PendingMutation,
   SyncEngine,
+  type Shape,
   type SyncFrame,
   type WebSocketEvents,
   type WebSocketLike,
@@ -116,6 +117,7 @@ function page(
     hasMore,
     authorityId,
     compactedThrough,
+    viewId: '',
     records: rows.map((rowId, i) => ({
       serverVersion: serverVersion - rows.length + i + 1,
       table: 't',
@@ -151,7 +153,12 @@ describe('WebSocketSyncClient', () => {
     expect(client.getSnapshot().connection).toBe('connecting');
     first.open();
     const opening = first.take();
-    expect(opening[0]).toEqual({ kind: 'pullRequest', clientId: 'c1', sinceVersion: 0 });
+    expect(opening[0]).toEqual({
+      kind: 'pullRequest',
+      clientId: 'c1',
+      sinceVersion: 0,
+      shape: null,
+    });
     expect(ids(opening[1])).toEqual([1, 2]);
 
     // New writes go out immediately, and only the new ones.
@@ -161,7 +168,13 @@ describe('WebSocketSyncClient', () => {
     // Only a complete page retires; the ack alone does nothing.
     first.deliver({
       kind: 'pushAck',
-      receipt: { serverVersion: 3, lastMutationId: 3, appliedCount: 3, deduplicatedCount: 0 },
+      receipt: {
+        serverVersion: 3,
+        lastMutationId: 3,
+        appliedCount: 3,
+        deduplicatedCount: 0,
+        rejections: [],
+      },
     });
     expect(engine.getStatus().pendingCount).toBe(3);
     first.deliver(page(2, 2, false, ['a', 'b']));
@@ -175,7 +188,12 @@ describe('WebSocketSyncClient', () => {
     expect(second).not.toBe(first);
     second.open();
     const resumed = second.take();
-    expect(resumed[0]).toEqual({ kind: 'pullRequest', clientId: 'c1', sinceVersion: 2 });
+    expect(resumed[0]).toEqual({
+      kind: 'pullRequest',
+      clientId: 'c1',
+      sinceVersion: 2,
+      shape: null,
+    });
     expect(ids(resumed[1])).toEqual([3]);
 
     // A partial page never retires, even if it reports the watermark.
@@ -249,7 +267,12 @@ describe('WebSocketSyncClient', () => {
     vi.advanceTimersByTime(100);
     const restored = last();
     restored.open();
-    expect(restored.take()[0]).toEqual({ kind: 'pullRequest', clientId: 'c1', sinceVersion: 3 });
+    expect(restored.take()[0]).toEqual({
+      kind: 'pullRequest',
+      clientId: 'c1',
+      sinceVersion: 3,
+      shape: null,
+    });
     restored.deliver({ kind: 'error', code: 'version_ahead', message: 'authority was reset' });
     // A new session right away (no backoff), subscribed from 0, pushing nothing yet.
     expect(restored.closedWith?.code).toBe(4001);
@@ -257,7 +280,9 @@ describe('WebSocketSyncClient', () => {
     const fresh = last();
     expect(fresh).not.toBe(restored);
     fresh.open();
-    expect(fresh.take()).toEqual([{ kind: 'pullRequest', clientId: 'c1', sinceVersion: 0 }]);
+    expect(fresh.take()).toEqual([
+      { kind: 'pullRequest', clientId: 'c1', sinceVersion: 0, shape: null },
+    ]);
     engine.mutate('t', 'b', { v: 2 });
     expect(fresh.take()).toEqual([]);
     // The old base stays visible while the new one is read.
@@ -272,6 +297,56 @@ describe('WebSocketSyncClient', () => {
     expect(ids(push)).toEqual([8, 9]);
     expect(push).toMatchObject({ authorityId: 'auth-2' });
     expect(client.getSnapshot().connection).toBe('open');
+    client.stop();
+  });
+
+  it('subscribes to a changed shape on a session of its own, without losing pushes', () => {
+    const engine = new SyncEngine('c1', 7);
+    const client = harness(engine);
+    client.start();
+    last().open();
+    last().take();
+    last().deliver(page(5, 0, false, ['a']));
+    engine.mutate('t', 'b', { v: 1 });
+
+    const old = last();
+    const shape: Shape = { tables: [{ table: 't', where: [] }] };
+    engine.setShape(shape);
+    expect(old.closedWith?.code).toBe(1000);
+    const fresh = last();
+    expect(fresh).not.toBe(old);
+    fresh.open();
+    const [subscribe, push] = fresh.take();
+    expect(subscribe).toEqual({ kind: 'pullRequest', clientId: 'c1', sinceVersion: 0, shape });
+    expect(ids(push)).toEqual([1]);
+    // A late page of the old session is ignored.
+    old.deliver(page(6, 0, false, ['stale']));
+    expect(engine.queryTable('t').map((r) => r.id)).toEqual(['a', 'b']);
+    client.stop();
+  });
+
+  it('reports rejections from acknowledgements', () => {
+    const engine = new SyncEngine('c1', 7);
+    const reasons: string[] = [];
+    engine.onRejected(({ reason }) => reasons.push(reason));
+    const client = harness(engine);
+    client.start();
+    last().open();
+    engine.mutate('t', 'a', { v: 1 });
+    const rejection = { mutationId: 1, table: 't', rowId: 'a', reason: 'read-only' };
+    last().deliver({
+      kind: 'pushAck',
+      receipt: {
+        serverVersion: 0,
+        lastMutationId: 1,
+        appliedCount: 0,
+        deduplicatedCount: 0,
+        rejections: [rejection],
+      },
+    });
+    expect(reasons).toEqual(['read-only']);
+    last().deliver(page(0, 1));
+    expect(engine.queryTable('t')).toEqual([]);
     client.stop();
   });
 
@@ -294,7 +369,12 @@ describe('WebSocketSyncClient', () => {
     const rebuilding = last();
     rebuilding.open();
     const opening = rebuilding.take();
-    expect(opening[0]).toEqual({ kind: 'pullRequest', clientId: 'c1', sinceVersion: 0 });
+    expect(opening[0]).toEqual({
+      kind: 'pullRequest',
+      clientId: 'c1',
+      sinceVersion: 0,
+      shape: null,
+    });
     expect(ids(opening[1])).toEqual([1]);
     rebuilding.deliver(page(8, 1, true, ['b'], 'auth-1', 7));
     expect(engine.queryTable('t').map((r) => r.id)).toEqual(['a', 'b', 'c']);

@@ -1,4 +1,3 @@
-import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import {
   type HlcTimestamp,
   MAX_HLC_LOGICAL,
@@ -6,12 +5,7 @@ import {
   type RowFields,
 } from '@lumen-sync/core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import {
-  SCHEMA_VERSION,
-  SqliteAuthority,
-  type SqlRow,
-  type SyncSqlStorage,
-} from '../src/authority.js';
+import { SCHEMA_VERSION, SqliteAuthority } from '../src/authority.js';
 import {
   authorized,
   corsAllowOrigin,
@@ -22,40 +16,7 @@ import {
 import { D1Authority } from '../src/d1.js';
 import { EdgeAuthorityError } from '../src/errors.js';
 import { type RunningEdgeHost, startEdgeMiniflare } from './bundle.js';
-
-/** Adapts Node 26's built-in `node:sqlite` `DatabaseSync` to `SyncSqlStorage`. */
-function createNodeSqlStorage(): { storage: SyncSqlStorage; db: DatabaseSync } {
-  const db = new DatabaseSync(':memory:');
-  let inTx = false;
-  const storage: SyncSqlStorage = {
-    exec<T extends SqlRow>(query: string, ...bindings: unknown[]): T[] {
-      const stmt = db.prepare(query);
-      const params = bindings as SQLInputValue[];
-      const trimmed = query.trimStart().toUpperCase();
-      if (trimmed.startsWith('SELECT')) {
-        return stmt.all(...params) as unknown as T[];
-      }
-      stmt.run(...params);
-      return [];
-    },
-    transactionSync<T>(fn: () => T): T {
-      if (inTx) return fn();
-      inTx = true;
-      db.exec('BEGIN IMMEDIATE');
-      try {
-        const result = fn();
-        db.exec('COMMIT');
-        return result;
-      } catch (error: unknown) {
-        db.exec('ROLLBACK');
-        throw error;
-      } finally {
-        inTx = false;
-      }
-    },
-  };
-  return { storage, db };
-}
+import { createNodeSqlStorage } from './node-storage.js';
 
 const NOW = 1_000_000;
 
@@ -201,6 +162,7 @@ describe('SqliteAuthority (DO SQLite semantics)', () => {
       lastMutationId: 1,
       appliedCount: 1,
       deduplicatedCount: 0,
+      rejections: [],
     });
   });
 
@@ -273,6 +235,7 @@ describe('SqliteAuthority (DO SQLite semantics)', () => {
       lastMutationId: 1,
       appliedCount: 1,
       deduplicatedCount: 0,
+      rejections: [],
     });
 
     // An upsert newer than the purge floor recreates the row cleanly.

@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
-use lumen_sync_core::{PresenceState, PullPage, SyncFrame};
+use lumen_sync_core::{PresenceState, PullPage, Rejection, SyncFrame};
 
 use crate::engine::{RebaseOutcome, ResyncReason, SyncEngine};
 
@@ -153,6 +153,12 @@ pub struct Session {
     /// Highest mutation id sent on the current socket, under numbering `sent_epoch`.
     sent_through: u64,
     sent_epoch: u64,
+    /// `subscription_epoch` the current socket subscribed with.
+    subscribed_epoch: u64,
+    /// Rejections up to this mutation id were reported, under numbering `reported_epoch`.
+    reported_through: u64,
+    reported_epoch: u64,
+    rejections: Vec<Rejection>,
     /// Resyncs started since the last complete page.
     resync_streak: u32,
     last_inbound_ms: u64,
@@ -172,6 +178,10 @@ impl Session {
             next_conn: 1,
             sent_through: 0,
             sent_epoch: 0,
+            subscribed_epoch: 0,
+            reported_through: 0,
+            reported_epoch: 0,
+            rejections: Vec::new(),
             resync_streak: 0,
             last_inbound_ms: 0,
             own_presence: BTreeMap::new(),
@@ -198,6 +208,13 @@ impl Session {
         std::mem::take(&mut self.actions)
     }
 
+    /// Mutations the authority's policy refused since the last call, each reported once. The
+    /// optimistic copy goes with the next complete page.
+    #[must_use]
+    pub fn take_rejections(&mut self) -> Vec<Rejection> {
+        std::mem::take(&mut self.rejections)
+    }
+
     pub fn start(&mut self, engine: &SyncEngine) {
         if self.started {
             return;
@@ -218,8 +235,8 @@ impl Session {
         self.snapshot.connection = ConnectionState::Stopped;
     }
 
-    /// Call after every local write and `set_online`: sends new mutations, or follows the
-    /// partition switch.
+    /// Call after every local write, `set_shape`, and `set_online`: sends new mutations,
+    /// resubscribes, or follows the partition switch.
     pub fn engine_changed(&mut self, engine: &SyncEngine) {
         if !self.started || self.snapshot.connection == ConnectionState::Failed {
             return;
@@ -228,6 +245,10 @@ impl Session {
             self.close("partitioned");
             self.snapshot.connection = ConnectionState::Offline;
         } else if self.conn.is_none() {
+            self.connect(Duration::ZERO, ConnectionState::Connecting);
+        } else if self.open && self.subscribed_epoch != engine.subscription_epoch() {
+            // Pages in flight answer the old shape, so the new one gets a session of its own.
+            self.close("shape changed");
             self.connect(Duration::ZERO, ConnectionState::Connecting);
         } else {
             self.flush(engine);
@@ -285,11 +306,13 @@ impl Session {
         self.last_inbound_ms = now_ms;
         self.sent_through = 0;
         self.sent_epoch = engine.mutation_epoch();
+        self.subscribed_epoch = engine.subscription_epoch();
         self.snapshot.connection = ConnectionState::Open;
         self.snapshot.sessions += 1;
         self.send(&SyncFrame::PullRequest {
             since_version: engine.pull_cursor(),
             client_id: engine.client_id().to_owned(),
+            shape: engine.shape().cloned(),
         });
         self.resend_presence(engine);
         self.flush(engine);
@@ -315,6 +338,7 @@ impl Session {
                 has_more,
                 authority_id,
                 compacted_through,
+                view_id,
             } => {
                 let page = PullPage {
                     server_version,
@@ -323,6 +347,7 @@ impl Session {
                     has_more,
                     authority_id,
                     compacted_through,
+                    view_id,
                 };
                 match engine.rebase(page, now_ms) {
                     Ok(RebaseOutcome::Resync) => self.restart_for_resync(engine),
@@ -353,7 +378,18 @@ impl Session {
             SyncFrame::Pong { sent_at_ms } => {
                 self.snapshot.rtt_ms = Some(now_ms.saturating_sub(sent_at_ms));
             }
-            SyncFrame::PushAck { .. } => {}
+            SyncFrame::PushAck { receipt } => {
+                if self.reported_epoch != engine.mutation_epoch() {
+                    self.reported_epoch = engine.mutation_epoch();
+                    self.reported_through = 0;
+                }
+                for rejection in receipt.rejections {
+                    if rejection.mutation_id > self.reported_through {
+                        self.reported_through = rejection.mutation_id;
+                        self.rejections.push(rejection);
+                    }
+                }
+            }
             SyncFrame::Error { code, message } => {
                 if AUTHORITY_RESET_CODES.contains(&code.as_str()) {
                     self.record_error(&code, message);
@@ -494,6 +530,7 @@ fn millis(duration: Duration) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use lumen_sync_core::{PushReceipt, Shape};
     use serde_json::json;
 
     use super::*;
@@ -552,6 +589,7 @@ mod tests {
             has_more: false,
             authority_id: authority.to_owned(),
             compacted_through: 0,
+            view_id: String::new(),
         }
     }
 
@@ -683,6 +721,55 @@ mod tests {
         write(&mut engine, "a");
         session.engine_changed(&engine);
         assert_eq!(session.take_actions(), []);
+    }
+
+    #[test]
+    fn a_changed_shape_resubscribes_on_a_fresh_socket() {
+        let (mut engine, mut session) = setup();
+        open(&mut engine, &mut session);
+        session.handle(&mut engine, message(1, &delta(4, 0, "x")), NOW);
+        let shape = Shape { tables: vec![] };
+        engine.set_shape(Some(shape.clone()));
+        session.engine_changed(&engine);
+        let (connects, _, closed) = drain(&mut session);
+        assert_eq!((connects, closed), (vec![(2, Duration::ZERO)], true));
+        session.handle(&mut engine, Event::Opened { conn: 2 }, NOW);
+        let subscribe = SyncFrame::PullRequest {
+            since_version: 0,
+            client_id: "c-test".to_owned(),
+            shape: Some(shape),
+        };
+        assert_eq!(drain(&mut session).1, [subscribe]);
+    }
+
+    #[test]
+    fn rejections_are_reported_once_and_roll_back_with_the_next_page() {
+        let (mut engine, mut session) = setup();
+        open(&mut engine, &mut session);
+        session.handle(&mut engine, message(1, &delta(4, 0, "x")), NOW);
+        write(&mut engine, "a");
+        write(&mut engine, "b");
+        session.engine_changed(&engine);
+        let ack = SyncFrame::PushAck {
+            receipt: PushReceipt {
+                server_version: 5,
+                last_mutation_id: 2,
+                applied_count: 1,
+                deduplicated_count: 0,
+                rejections: vec![Rejection {
+                    mutation_id: 1,
+                    table: "tasks".to_owned(),
+                    row_id: "a".to_owned(),
+                    reason: "no".to_owned(),
+                }],
+            },
+        };
+        session.handle(&mut engine, message(1, &ack), NOW);
+        session.handle(&mut engine, message(1, &ack), NOW);
+        assert_eq!(session.take_rejections().len(), 1);
+        assert_eq!(engine.query("tasks").len(), 2);
+        session.handle(&mut engine, message(1, &delta(5, 2, "x")), NOW);
+        assert!(engine.query("tasks").is_empty());
     }
 
     #[test]

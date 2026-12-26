@@ -2,16 +2,17 @@ import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { Log, LogLevel, Miniflare, type MiniflareOptions } from 'miniflare';
 
-const entryPoint = fileURLToPath(new URL('../src/entrypoint.ts', import.meta.url));
-let cachedScript: Promise<string> | null = null;
+const defaultEntryPoint = fileURLToPath(new URL('../src/entrypoint.ts', import.meta.url));
+const cachedScripts = new Map<string, Promise<string>>();
 
 /**
  * Bundles `@lumen-sync/edge` into a self-contained ESM Worker script suitable for `workerd` /
  * Miniflare (externalizing `cloudflare:workers`, exactly as `wrangler deploy` does).
  */
-export function getEdgeWorkerScript(): Promise<string> {
-  if (cachedScript === null) {
-    cachedScript = build({
+export function getEdgeWorkerScript(entryPoint = defaultEntryPoint): Promise<string> {
+  let script = cachedScripts.get(entryPoint);
+  if (!script) {
+    script = build({
       entryPoints: [entryPoint],
       bundle: true,
       format: 'esm',
@@ -26,11 +27,14 @@ export function getEdgeWorkerScript(): Promise<string> {
       if (!output) throw new Error('esbuild produced no output for @lumen-sync/edge');
       return output.text;
     });
+    cachedScripts.set(entryPoint, script);
   }
-  return cachedScript;
+  return script;
 }
 
 export interface StartEdgeOptions {
+  /** Worker module exporting `EdgeSyncCoordinator`. Defaults to the package's own entrypoint. */
+  readonly entryPoint?: string;
   /** Enable Durable Object SQLite coordinator (`SYNC_COORDINATOR`). Defaults to `true`. */
   readonly durableObject?: boolean;
   /** Enable Cloudflare D1 database binding (`DB`). Defaults to `false`. */
@@ -49,7 +53,7 @@ type WorkerEnv = NonNullable<MiniflareOptions['workers'][number]['config']['env'
 
 /** Spawns a local `workerd` instance (via Miniflare) running `@lumen-sync/edge` on a free port. */
 export async function startEdgeMiniflare(options: StartEdgeOptions = {}): Promise<RunningEdgeHost> {
-  const script = await getEdgeWorkerScript();
+  const script = await getEdgeWorkerScript(options.entryPoint);
   const useDo = options.durableObject ?? true;
   const env: WorkerEnv = {};
   if (useDo) {

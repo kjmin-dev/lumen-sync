@@ -202,5 +202,6 @@ pub fn subscribe(client: &str, since_version: u64) -> SyncFrame {
     SyncFrame::PullRequest {
         since_version,
         client_id: client.to_owned(),
+        shape: None,
     }
 }

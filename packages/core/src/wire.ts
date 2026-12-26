@@ -1,5 +1,6 @@
 import type { AuthoritativeDelta, FieldValue, PendingMutation, RowFields } from './engine.js';
 import type { HlcTimestamp } from './hlc.js';
+import type { Shape, ShapeCondition, ShapeOp, TableShape } from './shape.js';
 
 /**
  * TypeScript side of the `LS` frame envelope defined in `docs/design.md` §4 and implemented by
@@ -9,11 +10,21 @@ export const FRAME_MAGIC = [0x4c, 0x53] as const;
 export const FRAME_VERSION = 1;
 export const FRAME_HEADER_LEN = 8;
 
+/** A mutation the authority's policy refused (`docs/design.md` §8). */
+export interface MutationRejection {
+  readonly mutationId: number;
+  readonly table: string;
+  readonly rowId: string;
+  readonly reason: string;
+}
+
 export interface PushReceipt {
   readonly serverVersion: number;
   readonly lastMutationId: number;
   readonly appliedCount: number;
   readonly deduplicatedCount: number;
+  /** Mutations of this push the policy refused, now or on an earlier attempt. */
+  readonly rejections: readonly MutationRejection[];
 }
 
 export interface PresenceState {
@@ -37,7 +48,13 @@ export type SyncFrame =
       readonly authorityId: string | null;
     }
   | { readonly kind: 'pushAck'; readonly receipt: PushReceipt }
-  | { readonly kind: 'pullRequest'; readonly sinceVersion: number; readonly clientId: string }
+  | {
+      readonly kind: 'pullRequest';
+      readonly sinceVersion: number;
+      readonly clientId: string;
+      /** The rows to sync; `null` for every row the caller may read. */
+      readonly shape: Shape | null;
+    }
   | {
       readonly kind: 'pullDelta';
       readonly serverVersion: number;
@@ -49,6 +66,11 @@ export type SyncFrame =
       readonly authorityId: string;
       /** Tombstones at or below this version may have been purged (`docs/design.md` §5). */
       readonly compactedThrough: number;
+      /**
+       * Identifies the set of rows the page was filtered to (empty: unfiltered); a change means
+       * the replica must rebuild its base (`docs/design.md` §8).
+       */
+      readonly viewId: string;
     }
   | { readonly kind: 'presence'; readonly state: PresenceState }
   | { readonly kind: 'ping'; readonly sentAtMs: number }
@@ -224,6 +246,50 @@ function nullableStr(obj: Json, key: string, path: string): string | null {
   return value;
 }
 
+const SHAPE_OPS: ReadonlySet<string> = new Set<ShapeOp>(['eq', 'ne', 'lt', 'lte', 'gt', 'gte']);
+
+function isShapeOp(value: string): value is ShapeOp {
+  return SHAPE_OPS.has(value);
+}
+
+function parseCondition(value: unknown, path: string): ShapeCondition {
+  const obj = expectObject(value, path);
+  const field = str(obj, 'field', path);
+  const op = str(obj, 'op', path);
+  const operand = obj['value'];
+  if (op === 'in' && Array.isArray(operand) && operand.every(isFieldValue)) {
+    return { field, op, value: operand };
+  }
+  if (isShapeOp(op) && isFieldValue(operand)) return { field, op, value: operand };
+  throw new FrameDecodeError(`${path} has an unknown op or a value that does not fit it`);
+}
+
+function parseTableShape(value: unknown, path: string): TableShape {
+  const obj = expectObject(value, path);
+  return {
+    table: str(obj, 'table', path),
+    where: array(obj, 'where', path).map((c, i) => parseCondition(c, `${path}.where[${i}]`)),
+  };
+}
+
+/** Checks untrusted JSON (a frame, a stored replica) and returns it as a `Shape`. */
+export function parseShape(value: unknown, path = 'shape'): Shape {
+  const obj = expectObject(value, path);
+  return {
+    tables: array(obj, 'tables', path).map((t, i) => parseTableShape(t, `${path}.tables[${i}]`)),
+  };
+}
+
+function parseRejection(value: unknown, path: string): MutationRejection {
+  const obj = expectObject(value, path);
+  return {
+    mutationId: uint(obj, 'mutationId', path),
+    table: str(obj, 'table', path),
+    rowId: str(obj, 'rowId', path),
+    reason: str(obj, 'reason', path),
+  };
+}
+
 function parseFrame(value: unknown): SyncFrame {
   const obj = expectObject(value, 'frame');
   const kind = obj['kind'];
@@ -246,15 +312,21 @@ function parseFrame(value: unknown): SyncFrame {
           lastMutationId: uint(receipt, 'lastMutationId', 'frame.receipt'),
           appliedCount: uint(receipt, 'appliedCount', 'frame.receipt'),
           deduplicatedCount: uint(receipt, 'deduplicatedCount', 'frame.receipt'),
+          rejections: array(receipt, 'rejections', 'frame.receipt').map((r, i) =>
+            parseRejection(r, `frame.receipt.rejections[${i}]`),
+          ),
         },
       };
     }
-    case 'pullRequest':
+    case 'pullRequest': {
+      const shape = obj['shape'];
       return {
         kind,
         sinceVersion: uint(obj, 'sinceVersion', 'frame'),
         clientId: str(obj, 'clientId', 'frame'),
+        shape: shape === null || shape === undefined ? null : parseShape(shape, 'frame.shape'),
       };
+    }
     case 'pullDelta':
       return {
         kind,
@@ -264,6 +336,7 @@ function parseFrame(value: unknown): SyncFrame {
         hasMore: bool(obj, 'hasMore', 'frame'),
         authorityId: str(obj, 'authorityId', 'frame'),
         compactedThrough: uint(obj, 'compactedThrough', 'frame'),
+        viewId: str(obj, 'viewId', 'frame'),
       };
     case 'presence': {
       const state = expectObject(obj['state'], 'frame.state');

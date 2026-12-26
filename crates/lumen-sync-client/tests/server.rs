@@ -8,7 +8,7 @@ use lumen_sync_client::{
     ConnectionState, Connector, Endpoint, Event, Fields, Presence, Row, Session, SessionOptions,
     SyncEngine, connect,
 };
-use lumen_sync_core::SqliteAuthorityEngine;
+use lumen_sync_core::{Principal, SqliteAuthorityEngine};
 use lumen_sync_server::{App, ServerConfig, serve};
 use serde_json::json;
 use tokio::net::{TcpListener, TcpStream};
@@ -217,7 +217,7 @@ async fn loses_and_duplicates_nothing_across_30_socket_drops() {
     let page = server
         .app
         .authority()
-        .pull(client_id, 0)
+        .pull(Arc::new(Principal::anonymous()), client_id, 0, None)
         .await
         .expect("pull");
     assert_eq!(page.last_mutation_id, 150);

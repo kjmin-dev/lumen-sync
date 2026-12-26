@@ -39,6 +39,11 @@ export interface RowState {
   clocks: RowClocks;
 }
 
+/** The fields a reader sees, or `null` when the row is deleted or was never written. */
+export function visibleFields(state: RowState): Record<string, FieldValue> | null {
+  return state.clocks.upserted && !isRowDeleted(state) ? state.data : null;
+}
+
 function emptyDict<T>(): Record<string, T> {
   return Object.create(null) as Record<string, T>;
 }

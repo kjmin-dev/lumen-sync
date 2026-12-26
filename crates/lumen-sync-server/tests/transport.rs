@@ -307,6 +307,7 @@ async fn websocket_reports_client_errors_and_closes_on_protocol_violations() {
         &SyncFrame::PullRequest {
             since_version: 50,
             client_id: "e".into(),
+            shape: None,
         },
     )
     .await;

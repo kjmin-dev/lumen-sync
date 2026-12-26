@@ -1,6 +1,7 @@
 import { type ChildProcess, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { connect, createServer, type Server, type Socket } from 'node:net';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 /** Shared helpers for the end-to-end suites: authority processes, a TCP proxy, and polling. */
@@ -23,8 +24,23 @@ export function authorityBinary(): string {
 }
 
 /** Starts `lumen-sync-server` on a free port with an in-memory database. */
-export async function spawnAuthority(args: readonly string[]): Promise<Authority> {
-  const child = spawn(authorityBinary(), ['--db', ':memory:', '--listen', '127.0.0.1:0', ...args], {
+export function spawnAuthority(args: readonly string[]): Promise<Authority> {
+  return spawnServer(authorityBinary(), ['--db', ':memory:', '--listen', '127.0.0.1:0', ...args]);
+}
+
+/** Starts `crates/lumen-sync-server/examples/policy_server.rs` on a free port. */
+export function spawnPolicyServer(): Promise<Authority> {
+  const binary = join(dirname(authorityBinary()), 'examples', 'policy_server');
+  if (!existsSync(binary)) {
+    throw new Error(
+      `${binary} not found; run \`cargo build -p lumen-sync-server --example policy_server\` first`,
+    );
+  }
+  return spawnServer(binary, ['127.0.0.1:0']);
+}
+
+async function spawnServer(binary: string, args: readonly string[]): Promise<Authority> {
+  const child = spawn(binary, args, {
     stdio: ['ignore', 'pipe', 'inherit'],
     env: { ...process.env, RUST_LOG: 'warn' },
   });
@@ -45,14 +61,17 @@ export async function spawnAuthority(args: readonly string[]): Promise<Authority
   return { url, child };
 }
 
-/** Sends SIGTERM and requires a clean exit (graceful drain + WAL checkpoint). */
-export async function stopAuthority(authority: Authority): Promise<void> {
+/** Signals the server and requires a clean exit (graceful drain + WAL checkpoint). */
+export async function stopAuthority(
+  authority: Authority,
+  signal: 'SIGTERM' | 'SIGINT' = 'SIGTERM',
+): Promise<void> {
   const { child } = authority;
   if (child.exitCode !== null) return;
   const exited = new Promise<number | null>((resolve) => child.once('exit', resolve));
-  child.kill('SIGTERM');
+  child.kill(signal);
   const code = await exited;
-  if (code !== 0) throw new Error(`lumen-sync-server exited with ${code} after SIGTERM`);
+  if (code !== 0) throw new Error(`lumen-sync-server exited with ${code} after ${signal}`);
 }
 
 export interface Proxy {

@@ -6,7 +6,10 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use lumen_sync_core::{DeltaRecord, Hlc, MutationEnvelope, PresenceState, PushReceipt, SyncFrame};
+use lumen_sync_core::{
+    Condition, DeltaRecord, Hlc, MutationEnvelope, Op, PresenceState, PushReceipt, Rejection,
+    Shape, SyncFrame, TableShape,
+};
 use serde_json::json;
 
 fn fixtures() -> Vec<(&'static str, SyncFrame)> {
@@ -46,6 +49,12 @@ fn fixtures() -> Vec<(&'static str, SyncFrame)> {
                     last_mutation_id: 2,
                     applied_count: 1,
                     deduplicated_count: 1,
+                    rejections: vec![Rejection {
+                        mutation_id: 2,
+                        table: "issues".to_owned(),
+                        row_id: "iss-0".to_owned(),
+                        reason: "only the owner may delete an issue".to_owned(),
+                    }],
                 },
             },
         ),
@@ -54,6 +63,37 @@ fn fixtures() -> Vec<(&'static str, SyncFrame)> {
             SyncFrame::PullRequest {
                 since_version: 7,
                 client_id: "client-b".to_owned(),
+                shape: None,
+            },
+        ),
+        (
+            "pull_request_shape",
+            SyncFrame::PullRequest {
+                since_version: 0,
+                client_id: "client-b".to_owned(),
+                shape: Some(Shape {
+                    tables: vec![
+                        TableShape {
+                            table: "issues".to_owned(),
+                            r#where: vec![
+                                Condition {
+                                    field: "done".to_owned(),
+                                    op: Op::Eq,
+                                    value: json!(false),
+                                },
+                                Condition {
+                                    field: "project".to_owned(),
+                                    op: Op::In,
+                                    value: json!(["p-1", "p-2"]),
+                                },
+                            ],
+                        },
+                        TableShape {
+                            table: "labels".to_owned(),
+                            r#where: vec![],
+                        },
+                    ],
+                }),
             },
         ),
         (
@@ -82,6 +122,7 @@ fn fixtures() -> Vec<(&'static str, SyncFrame)> {
                 has_more: true,
                 authority_id: "5f0c2a9e41d84b7c9a1e3d6b8f2c4e10".to_owned(),
                 compacted_through: 4,
+                view_id: "8c5d1f0e2b7a9634".to_owned(),
             },
         ),
         (

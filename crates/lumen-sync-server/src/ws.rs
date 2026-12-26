@@ -16,7 +16,7 @@ use http::{HeaderMap, Request, Response, StatusCode};
 use hyper::body::Incoming;
 use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
-use lumen_sync_core::{PresenceState, SyncFrame};
+use lumen_sync_core::{PresenceState, Principal, Shape, SyncFrame};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::time::{Instant, timeout};
 use tokio_tungstenite::WebSocketStream;
@@ -47,6 +47,7 @@ pub(crate) fn upgrade(
     req: Request<Incoming>,
     app: &Arc<App>,
     ctx: &ConnContext,
+    principal: Arc<Principal>,
 ) -> Result<Response<Body>, ApiError> {
     let headers = req.headers();
     if !header_has_token(headers, header::CONNECTION, "upgrade")
@@ -103,7 +104,9 @@ pub(crate) fn upgrade(
                     Some(config),
                 )
                 .await;
-                Session::new(app, ctx.peer).run(socket, &ctx).await;
+                Session::new(app, ctx.peer, principal)
+                    .run(socket, &ctx)
+                    .await;
             }
             Err(err) => debug!(peer = %ctx.peer, %err, "websocket upgrade failed"),
         }
@@ -148,10 +151,14 @@ struct Session {
     app: Arc<App>,
     id: u64,
     peer: SocketAddr,
+    /// Established at the upgrade, for the whole session.
+    principal: Arc<Principal>,
     /// The replica this session speaks for, fixed by its first frame that names one.
     client_id: Option<String>,
     /// Version delivered to the replica; `Some` once it subscribed with `pullRequest`.
     cursor: Option<u64>,
+    /// The rows the replica subscribed to.
+    shape: Option<Arc<Shape>>,
     /// Watermark delivered on the last complete page, so a push that changed no rows (it lost
     /// every LWW comparison) still reaches the replica and retires its pending mutations.
     delivered_mark: Option<u64>,
@@ -159,13 +166,15 @@ struct Session {
 }
 
 impl Session {
-    fn new(app: Arc<App>, peer: SocketAddr) -> Self {
+    fn new(app: Arc<App>, peer: SocketAddr, principal: Arc<Principal>) -> Self {
         Self {
             id: app.session_id(),
             app,
             peer,
+            principal,
             client_id: None,
             cursor: None,
+            shape: None,
             delivered_mark: None,
             rooms: HashSet::new(),
         }
@@ -259,11 +268,13 @@ impl Session {
             SyncFrame::PullRequest {
                 since_version,
                 client_id,
+                shape,
             } => {
                 if let Err(err) = self.bind(&client_id) {
                     return self.reject_and_close(sink, err, CloseCode::Policy).await;
                 }
                 self.cursor = Some(since_version);
+                self.shape = shape.map(Arc::new);
                 self.stream_deltas(sink, true).await
             }
             SyncFrame::Push {
@@ -277,7 +288,12 @@ impl Session {
                 match self
                     .app
                     .authority
-                    .push(client_id, mutations, authority_id)
+                    .push(
+                        Arc::clone(&self.principal),
+                        client_id,
+                        mutations,
+                        authority_id,
+                    )
                     .await
                 {
                     Ok(receipt) => {
@@ -344,7 +360,17 @@ impl Session {
         };
         let mut first = true;
         loop {
-            let page = match self.app.authority.pull(client_id.clone(), since).await {
+            let page = self
+                .app
+                .authority
+                .pull(
+                    Arc::clone(&self.principal),
+                    client_id.clone(),
+                    since,
+                    self.shape.clone(),
+                )
+                .await;
+            let page = match page {
                 Ok(page) => page,
                 Err(err) => {
                     // Stop streaming to a replica the authority cannot serve (for example
@@ -357,6 +383,9 @@ impl Session {
                 || page.has_more
                 || self.delivered_mark != Some(page.last_mutation_id);
             if !(news || (force && first)) {
+                // Nothing visible changed. The next commit need not scan these rows again; the
+                // replica catches up on the version with its next page.
+                self.cursor = Some(page.server_version);
                 return Flow::Continue;
             }
             let (next, has_more, mark) =

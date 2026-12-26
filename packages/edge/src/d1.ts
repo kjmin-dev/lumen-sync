@@ -1,20 +1,31 @@
 import type { D1Database, D1PreparedStatement } from '@cloudflare/workers-types';
 import {
-  type AuthoritativeDelta,
   compareHlc,
   type HlcTimestamp,
+  type MutationRejection,
   type PendingMutation,
   type PullBundle,
   type PushReceipt,
+  type Shape,
   type SyncTransport,
 } from '@lumen-sync/core';
-import { type CompactionResult, SCHEMA_VERSION } from './authority.js';
+import {
+  applyMutation,
+  clientBindings,
+  type CompactionResult,
+  MIGRATE_2_TO_3,
+  PULL_ROWS,
+  type PullQueryRow,
+  SCHEMA_VERSION,
+  SELECT_CLIENT,
+  type StoredRowState,
+  UPSERT_CLIENT,
+  visibleRecords,
+} from './authority.js';
 import { DEFAULT_PUSH_LIMITS, type PushLimits } from './config.js';
 import { EdgeAuthorityError } from './errors.js';
 import {
   absentRowState,
-  applyDelete,
-  applyUpsert,
   generateAuthorityId,
   isRowDeleted,
   observeRemoteHlc,
@@ -22,14 +33,25 @@ import {
   parseRowData,
   parseStoredHlc,
   rowHlc,
-  type RowState,
   serializeRowClocks,
   validatePush,
 } from './lww.js';
+import {
+  ANONYMOUS,
+  checkOwner,
+  parseClient,
+  parseDepartures,
+  type Principal,
+  serializeDepartures,
+  type StoredClientRow,
+  type SyncPolicy,
+  validateShape,
+  View,
+} from './policy.js';
 
 /** Max `(table_name, row_id)` pairs per SELECT statement (90 params, under D1's 100-param limit). */
 const READ_KEYS_PER_STMT = 45;
-/** Max rows per multi-row UPSERT statement (70 params, under D1's 100-param limit). */
+/** Max rows per multi-row UPSERT statement (90 params, under D1's 100-param limit). */
 const WRITE_ROWS_PER_STMT = 10;
 /** Bounded retries when concurrent Worker isolates race on `sync_meta.commit_seq`. */
 const MAX_CAS_ATTEMPTS = 16;
@@ -39,6 +61,8 @@ export interface D1AuthorityOptions {
   readonly maxDriftMs?: number;
   readonly maxPullRecords?: number;
   readonly limits?: PushLimits;
+  /** Mutator hooks and read authorization; without one every caller may write and read all. */
+  readonly policy?: SyncPolicy | null;
 }
 
 interface D1MetaRow {
@@ -50,24 +74,13 @@ interface D1MetaRow {
   commit_seq: number;
 }
 
-interface D1WatermarkRow {
-  last_mutation_id: number;
-}
-
 interface D1StoredRow {
   table_name: string;
   row_id: string;
   data_json: string;
   clocks_json: string;
-}
-
-interface D1PullRow {
-  server_version: number;
-  table_name: string;
-  row_id: string;
-  deleted: number;
-  data_json: string;
-  clocks_json: string;
+  first_version: number;
+  left_json: string | null;
 }
 
 interface D1TombstoneRow {
@@ -82,7 +95,7 @@ interface PendingWrite {
   readonly rowId: string;
   readonly serverVersion: number;
   readonly committedMs: number;
-  readonly row: RowState;
+  readonly row: StoredRowState;
 }
 
 function rowKey(table: string, rowId: string): string {
@@ -121,6 +134,7 @@ export class D1Authority implements SyncTransport {
   private readonly maxDriftMs: number;
   private readonly maxPullRecords: number;
   private readonly limits: PushLimits;
+  private readonly policy: SyncPolicy | null;
   private clock: HlcTimestamp;
   private schemaReady = false;
 
@@ -130,6 +144,7 @@ export class D1Authority implements SyncTransport {
     this.maxDriftMs = options.maxDriftMs ?? 60_000;
     this.maxPullRecords = Math.max(1, options.maxPullRecords ?? 1_000);
     this.limits = options.limits ?? DEFAULT_PUSH_LIMITS;
+    this.policy = options.policy ?? null;
     this.clock = { wallMs: 0, logical: 0, nodeId };
   }
 
@@ -158,7 +173,9 @@ export class D1Authority implements SyncTransport {
       this.db.prepare(
         `CREATE TABLE IF NOT EXISTS client_watermarks (
           client_id TEXT PRIMARY KEY,
-          last_mutation_id INTEGER NOT NULL
+          last_mutation_id INTEGER NOT NULL,
+          subject TEXT,
+          rejections_json TEXT
         )`,
       ),
       this.db.prepare(
@@ -170,6 +187,8 @@ export class D1Authority implements SyncTransport {
           data_json TEXT NOT NULL,
           clocks_json TEXT NOT NULL,
           committed_ms INTEGER NOT NULL,
+          first_version INTEGER NOT NULL,
+          left_json TEXT,
           PRIMARY KEY (table_name, row_id)
         )`,
       ),
@@ -180,7 +199,11 @@ export class D1Authority implements SyncTransport {
         'CREATE INDEX IF NOT EXISTS idx_sync_rows_tombstones ON sync_rows(committed_ms) WHERE deleted = 1',
       ),
     ]);
-    const meta = await this.readMeta();
+    let meta = await this.readMeta();
+    if (Number(meta.schema_version) === 2) {
+      await this.migrateFrom2();
+      meta = await this.readMeta();
+    }
     if (Number(meta.schema_version) !== SCHEMA_VERSION) {
       throw new EdgeAuthorityError(
         500,
@@ -189,6 +212,25 @@ export class D1Authority implements SyncTransport {
       );
     }
     this.schemaReady = true;
+  }
+
+  /** Several isolates may race to migrate: the guard lets one batch through, whole. */
+  private async migrateFrom2(): Promise<void> {
+    try {
+      await this.db.batch([
+        this.db
+          .prepare(
+            `UPDATE sync_meta
+             SET commit_seq = CASE WHEN schema_version = 2 THEN commit_seq + 1 ELSE NULL END,
+                 schema_version = ?
+             WHERE id = 1`,
+          )
+          .bind(SCHEMA_VERSION),
+        ...MIGRATE_2_TO_3.map((stmt) => this.db.prepare(stmt)),
+      ]);
+    } catch (error: unknown) {
+      if (!isCasConflict(error)) throw error;
+    }
   }
 
   async authorityId(): Promise<string> {
@@ -242,6 +284,7 @@ export class D1Authority implements SyncTransport {
     mutations: readonly PendingMutation[],
     authorityId: string | null,
     physicalNowMs = Date.now(),
+    principal: Principal = ANONYMOUS,
   ): Promise<PushReceipt> {
     await this.ensureSchema();
     validatePush(clientId, mutations, this.limits);
@@ -260,9 +303,7 @@ export class D1Authority implements SyncTransport {
           `SELECT schema_version, server_version, authority_id, compacted_through, purge_floor_json, commit_seq
            FROM sync_meta WHERE id = 1`,
         ),
-        this.db
-          .prepare('SELECT last_mutation_id FROM client_watermarks WHERE client_id = ?')
-          .bind(clientId),
+        this.db.prepare(SELECT_CLIENT).bind(clientId),
       ];
       for (const chunk of groupByChunk(keyList, READ_KEYS_PER_STMT)) {
         const where = chunk.map(() => '(table_name = ? AND row_id = ?)').join(' OR ');
@@ -273,7 +314,8 @@ export class D1Authority implements SyncTransport {
         readStmts.push(
           this.db
             .prepare(
-              `SELECT table_name, row_id, data_json, clocks_json FROM sync_rows WHERE ${where}`,
+              `SELECT table_name, row_id, data_json, clocks_json, first_version, left_json
+               FROM sync_rows WHERE ${where}`,
             )
             .bind(...params),
         );
@@ -293,8 +335,11 @@ export class D1Authority implements SyncTransport {
         );
       }
 
-      const watermarkRow = (readResults[1]?.results as D1WatermarkRow[] | undefined)?.[0];
-      const initialWatermark = watermarkRow ? Number(watermarkRow.last_mutation_id) : 0;
+      const client = parseClient((readResults[1]?.results as StoredClientRow[] | undefined)?.[0]);
+      checkOwner(client, principal, clientId);
+      const claimed = client.subject === null && principal.subject !== null;
+      client.subject = principal.subject;
+      const initialWatermark = client.watermark;
       const initialVersion = Number(meta.server_version);
       const initialSeq = Number(meta.commit_seq);
       const purgeFloor =
@@ -302,21 +347,25 @@ export class D1Authority implements SyncTransport {
           ? parseStoredHlc('sync_meta', 'purge_floor', meta.purge_floor_json)
           : null;
 
-      const rows = new Map<string, RowState>();
+      const rows = new Map<string, StoredRowState>();
       for (let i = 2; i < readResults.length; i += 1) {
         const batchRows = (readResults[i]?.results as D1StoredRow[] | undefined) ?? [];
         for (const r of batchRows) {
           const table = String(r.table_name);
           const rowId = String(r.row_id);
           rows.set(rowKey(table, rowId), {
-            data: parseRowData(table, rowId, String(r.data_json)),
-            clocks: parseRowClocks(table, rowId, String(r.clocks_json)),
+            state: {
+              data: parseRowData(table, rowId, String(r.data_json)),
+              clocks: parseRowClocks(table, rowId, String(r.clocks_json)),
+            },
+            firstVersion: Number(r.first_version),
+            left: parseDepartures(r.left_json),
           });
         }
       }
 
       // 2. Deterministic in-memory merge & validation.
-      let lastSeen = initialWatermark;
+      const rejections: MutationRejection[] = [];
       let serverVersion = initialVersion;
       let nextClock = this.clock;
       let appliedCount = 0;
@@ -324,48 +373,61 @@ export class D1Authority implements SyncTransport {
       const dirty = new Map<string, PendingWrite>();
 
       for (const m of mutations) {
-        if (m.mutationId <= lastSeen) {
+        if (m.mutationId <= client.watermark) {
           deduplicatedCount += 1;
+          if (m.mutationId <= initialWatermark) {
+            const earlier = client.rejections.find((r) => r.mutationId === m.mutationId);
+            if (earlier) rejections.push(earlier);
+          }
           continue;
         }
-        if (m.mutationId !== lastSeen + 1) {
+        if (m.mutationId !== client.watermark + 1) {
           throw new EdgeAuthorityError(
             422,
             'mutation_gap',
-            `mutation gap for client \`${clientId}\`: expected mutation_id ${lastSeen + 1}, received ${m.mutationId}`,
+            `mutation gap for client \`${clientId}\`: expected mutation_id ${client.watermark + 1}, received ${m.mutationId}`,
           );
         }
         nextClock = observeRemoteHlc(nextClock, m.hlc, physicalNowMs, this.maxDriftMs);
 
+        client.watermark = m.mutationId;
+
         const key = rowKey(m.table, m.rowId);
-        let state = rows.get(key);
-        if (!state) {
-          state = absentRowState(purgeFloor);
-          rows.set(key, state);
+        const row = rows.get(key) ?? {
+          state: absentRowState(purgeFloor),
+          firstVersion: null,
+          left: {},
+        };
+        const outcome = applyMutation(this.policy, principal, m, row, serverVersion + 1);
+        if (outcome.rejection) {
+          client.rejections.push(outcome.rejection);
+          rejections.push(outcome.rejection);
+          continue;
         }
-        const changed =
-          m.patch === null ? applyDelete(state, m.hlc) : applyUpsert(state, m.patch, m.hlc);
-        if (changed) {
+        if (outcome.changed) {
           serverVersion += 1;
+          const created = { ...row, firstVersion: row.firstVersion ?? serverVersion };
+          rows.set(key, created);
           dirty.set(key, {
             table: m.table,
             rowId: m.rowId,
             serverVersion,
             committedMs: physicalNowMs,
-            row: state,
+            row: created,
           });
         }
-        lastSeen = m.mutationId;
         appliedCount += 1;
       }
 
       const receipt: PushReceipt = {
         serverVersion,
-        lastMutationId: lastSeen,
+        lastMutationId: client.watermark,
         appliedCount,
         deduplicatedCount,
+        rejections,
       };
-      if (lastSeen === initialWatermark && serverVersion === initialVersion) {
+      const clientChanged = client.watermark !== initialWatermark || claimed;
+      if (!clientChanged && serverVersion === initialVersion) {
         this.clock = nextClock;
         return receipt;
       }
@@ -381,42 +443,39 @@ export class D1Authority implements SyncTransport {
           )
           .bind(initialSeq, initialSeq + 1, serverVersion),
       ];
-      if (lastSeen !== initialWatermark) {
-        writeStmts.push(
-          this.db
-            .prepare(
-              `INSERT INTO client_watermarks (client_id, last_mutation_id) VALUES (?, ?)
-               ON CONFLICT(client_id) DO UPDATE SET last_mutation_id = excluded.last_mutation_id`,
-            )
-            .bind(clientId, lastSeen),
-        );
+      if (clientChanged) {
+        writeStmts.push(this.db.prepare(UPSERT_CLIENT).bind(...clientBindings(clientId, client)));
       }
       for (const chunk of groupByChunk([...dirty.values()], WRITE_ROWS_PER_STMT)) {
-        const placeholders = chunk.map(() => '(?, ?, ?, ?, ?, ?, ?)').join(', ');
+        const placeholders = chunk.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?)').join(', ');
         const params: unknown[] = [];
         for (const item of chunk) {
           params.push(
             item.table,
             item.rowId,
             item.serverVersion,
-            isRowDeleted(item.row) ? 1 : 0,
-            JSON.stringify(item.row.data),
-            serializeRowClocks(item.row.clocks),
+            isRowDeleted(item.row.state) ? 1 : 0,
+            JSON.stringify(item.row.state.data),
+            serializeRowClocks(item.row.state.clocks),
             item.committedMs,
+            item.row.firstVersion ?? item.serverVersion,
+            serializeDepartures(item.row.left),
           );
         }
         writeStmts.push(
           this.db
             .prepare(
               `INSERT INTO sync_rows
-                 (table_name, row_id, server_version, deleted, data_json, clocks_json, committed_ms)
+                 (table_name, row_id, server_version, deleted, data_json, clocks_json, committed_ms,
+                  first_version, left_json)
                VALUES ${placeholders}
                ON CONFLICT(table_name, row_id) DO UPDATE SET
                  server_version = excluded.server_version,
                  deleted = excluded.deleted,
                  data_json = excluded.data_json,
                  clocks_json = excluded.clocks_json,
-                 committed_ms = excluded.committed_ms`,
+                 committed_ms = excluded.committed_ms,
+                 left_json = excluded.left_json`,
             )
             .bind(...params),
         );
@@ -440,27 +499,21 @@ export class D1Authority implements SyncTransport {
   async pull(
     clientId: string,
     sinceVersion: number,
+    shape: Shape | null = null,
+    principal: Principal = ANONYMOUS,
     limit = this.maxPullRecords,
   ): Promise<PullBundle> {
     await this.ensureSchema();
+    validateShape(shape, this.limits);
+    const view = new View(this.policy, principal, shape);
     const pageLimit = Math.max(1, limit);
     const results = await this.db.batch([
       this.db.prepare(
         `SELECT schema_version, server_version, authority_id, compacted_through, purge_floor_json, commit_seq
          FROM sync_meta WHERE id = 1`,
       ),
-      this.db
-        .prepare('SELECT last_mutation_id FROM client_watermarks WHERE client_id = ?')
-        .bind(clientId),
-      this.db
-        .prepare(
-          `SELECT server_version, table_name, row_id, deleted, data_json, clocks_json
-           FROM sync_rows
-           WHERE server_version > ?
-           ORDER BY server_version ASC
-           LIMIT ?`,
-        )
-        .bind(sinceVersion, pageLimit + 1),
+      this.db.prepare(SELECT_CLIENT).bind(clientId),
+      this.db.prepare(PULL_ROWS).bind(sinceVersion, pageLimit + 1),
     ]);
 
     const meta = (results[0]?.results as D1MetaRow[] | undefined)?.[0];
@@ -475,38 +528,22 @@ export class D1Authority implements SyncTransport {
         `pull since version ${sinceVersion} is ahead of the authority (server_version ${current}); the replica belongs to a different or reset authority`,
       );
     }
-    const watermarkRow = (results[1]?.results as D1WatermarkRow[] | undefined)?.[0];
-    const lastMutationId = watermarkRow ? Number(watermarkRow.last_mutation_id) : 0;
-    const rows = (results[2]?.results as D1PullRow[] | undefined) ?? [];
-
+    const client = parseClient((results[1]?.results as StoredClientRow[] | undefined)?.[0]);
+    checkOwner(client, principal, clientId);
+    const rows = (results[2]?.results as PullQueryRow[] | undefined) ?? [];
     const hasMore = rows.length > pageLimit;
-    const sliced = hasMore ? rows.slice(0, pageLimit) : rows;
-    const records: AuthoritativeDelta[] = sliced.map((row) => {
-      const table = String(row.table_name);
-      const rowId = String(row.row_id);
-      const clocks = parseRowClocks(table, rowId, String(row.clocks_json));
-      const hlc = rowHlc({ data: {}, clocks });
-      if (!hlc) {
-        throw new EdgeAuthorityError(500, 'corrupt_row', `${table}/${rowId} has no clock`);
-      }
-      return {
-        serverVersion: Number(row.server_version),
-        table,
-        rowId,
-        hlc,
-        deleted: Number(row.deleted) !== 0,
-        data: parseRowData(table, rowId, String(row.data_json)),
-      };
-    });
-
-    const lastRecord = records.at(-1);
+    const page = hasMore ? rows.slice(0, pageLimit) : rows;
+    const last = page.at(-1);
+    // One scan per call: a page of hidden rows comes back empty and partial, and the replica
+    // pulls on from its version.
     return {
-      serverVersion: hasMore && lastRecord ? lastRecord.serverVersion : current,
-      lastMutationId,
-      records,
+      serverVersion: hasMore && last ? Number(last.server_version) : current,
+      lastMutationId: client.watermark,
+      records: visibleRecords(view, page, sinceVersion),
       hasMore,
       authorityId: String(meta.authority_id),
       compactedThrough: Number(meta.compacted_through),
+      viewId: view.id,
     };
   }
 

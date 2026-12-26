@@ -9,7 +9,7 @@ use hyper::body::{Bytes, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
-use lumen_sync_core::SyncFrame;
+use lumen_sync_core::{Principal, SyncFrame};
 use serde_json::json;
 use tokio::net::TcpStream;
 use tracing::{debug, error, info};
@@ -96,10 +96,10 @@ async fn route(
         }
         (&Method::OPTIONS, "/v1/sync" | "/v1/ws") => preflight(req.headers(), app),
         (_, "/v1/sync" | "/v1/ws") => {
-            guard(req.headers(), app)?;
+            let principal = Arc::new(guard(req.headers(), app)?);
             match (req.method(), path) {
-                (&Method::POST, "/v1/sync") => sync_over_http(req, app).await,
-                (&Method::GET, "/v1/ws") => ws::upgrade(req, app, ctx),
+                (&Method::POST, "/v1/sync") => sync_over_http(req, app, principal).await,
+                (&Method::GET, "/v1/ws") => ws::upgrade(req, app, ctx, principal),
                 _ => Err(ApiError::new(
                     StatusCode::METHOD_NOT_ALLOWED,
                     "method_not_allowed",
@@ -115,8 +115,8 @@ async fn route(
     }
 }
 
-/// Origin and bearer-token checks shared by `/v1/sync` and `/v1/ws`.
-fn guard(headers: &HeaderMap, app: &App) -> Result<(), ApiError> {
+/// Origin and identity checks shared by `/v1/sync` and `/v1/ws`.
+fn guard(headers: &HeaderMap, app: &App) -> Result<Principal, ApiError> {
     if !app.config.origin_allowed(headers) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
@@ -124,14 +124,13 @@ fn guard(headers: &HeaderMap, app: &App) -> Result<(), ApiError> {
             "origin is not allowed; pass it to --cors-origin",
         ));
     }
-    if !app.config.authorized(headers) {
-        return Err(ApiError::new(
+    app.authenticate(headers).ok_or_else(|| {
+        ApiError::new(
             StatusCode::UNAUTHORIZED,
             "unauthorized",
             "missing or invalid bearer token",
-        ));
-    }
-    Ok(())
+        )
+    })
 }
 
 fn preflight(headers: &HeaderMap, app: &App) -> Result<Response<Body>, ApiError> {
@@ -160,7 +159,11 @@ fn preflight(headers: &HeaderMap, app: &App) -> Result<Response<Body>, ApiError>
     Ok(response)
 }
 
-async fn sync_over_http(req: Request<Incoming>, app: &App) -> Result<Response<Body>, ApiError> {
+async fn sync_over_http(
+    req: Request<Incoming>,
+    app: &App,
+    principal: Arc<Principal>,
+) -> Result<Response<Body>, ApiError> {
     let headers = req.headers();
     // Requiring the binary content type forces a CORS preflight for browser callers, so a
     // cross-site `no-cors` POST cannot reach the authority.
@@ -214,12 +217,16 @@ async fn sync_over_http(req: Request<Incoming>, app: &App) -> Result<Response<Bo
     };
 
     let frame = SyncFrame::decode(&bytes)?;
-    let reply = exchange(frame, app).await?;
+    let reply = exchange(frame, app, principal).await?;
     Ok(binary_response(reply.encode()?))
 }
 
 /// One request frame in, one reply frame out (the HTTP binding of `docs/design.md` §4).
-pub(crate) async fn exchange(frame: SyncFrame, app: &App) -> Result<SyncFrame, ApiError> {
+pub(crate) async fn exchange(
+    frame: SyncFrame,
+    app: &App,
+    principal: Arc<Principal>,
+) -> Result<SyncFrame, ApiError> {
     match frame {
         SyncFrame::Push {
             client_id,
@@ -228,13 +235,18 @@ pub(crate) async fn exchange(frame: SyncFrame, app: &App) -> Result<SyncFrame, A
         } => Ok(SyncFrame::PushAck {
             receipt: app
                 .authority
-                .push(client_id, mutations, authority_id)
+                .push(principal, client_id, mutations, authority_id)
                 .await?,
         }),
         SyncFrame::PullRequest {
             since_version,
             client_id,
-        } => Ok(app.authority.pull(client_id, since_version).await?.into()),
+            shape,
+        } => Ok(app
+            .authority
+            .pull(principal, client_id, since_version, shape.map(Arc::new))
+            .await?
+            .into()),
         SyncFrame::Ping { sent_at_ms } => Ok(SyncFrame::Pong { sent_at_ms }),
         SyncFrame::Presence { state } => {
             // Fanned out to WebSocket sessions in the room and echoed to the HTTP caller.
@@ -290,6 +302,10 @@ mod tests {
     use super::*;
     use crate::ServerConfig;
 
+    async fn exchange(frame: SyncFrame, app: &App) -> Result<SyncFrame, ApiError> {
+        super::exchange(frame, app, Arc::new(Principal::anonymous())).await
+    }
+
     fn app() -> Arc<App> {
         let engine = SqliteAuthorityEngine::open_in_memory(1, 60_000).expect("engine");
         App::new(
@@ -332,6 +348,7 @@ mod tests {
         SyncFrame::PullRequest {
             since_version,
             client_id: client.to_owned(),
+            shape: None,
         }
     }
 
@@ -374,6 +391,7 @@ mod tests {
                 ref records,
                 ref authority_id,
                 compacted_through: 0,
+                ..
             } if records.len() == 1 && authority_id == app.authority.authority_id()
         ));
     }

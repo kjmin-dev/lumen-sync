@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use http::{HeaderMap, HeaderValue, header};
+use lumen_sync_core::Principal;
 
 /// Subprotocol every WebSocket client offers; the server echoes it on upgrade.
 pub const WS_PROTOCOL: &str = "lumen-sync.v1";
@@ -133,18 +134,39 @@ impl ServerConfig {
         let Some(expected) = &self.auth_token else {
             return true;
         };
-        let bearer = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "));
-        let subprotocol = offered_protocols(headers)
-            .into_iter()
-            .find_map(|p| p.strip_prefix(WS_BEARER_PREFIX));
-        [bearer, subprotocol]
-            .into_iter()
-            .flatten()
-            .any(|token| constant_time_eq(token.as_bytes(), expected.as_bytes()))
+        bearer_tokens(headers).any(|token| constant_time_eq(token.as_bytes(), expected.as_bytes()))
     }
+}
+
+/// Establishes who a request speaks for, replacing [`ServerConfig::auth_token`]. Installed with
+/// [`App::with_authenticator`](crate::App::with_authenticator); any
+/// `Fn(Option<&str>) -> Option<Principal>` is one.
+///
+/// Called on the async workers for every HTTP request and WebSocket upgrade, so it must not
+/// block: verify a signed token or look one up in memory. A WebSocket session keeps the identity
+/// it was opened with until it closes.
+pub trait Authenticator: Send + Sync {
+    /// `token` is the bearer token, if one was sent. `None` answers 401; return
+    /// [`Principal::anonymous`] to let a caller in without an identity.
+    fn authenticate(&self, token: Option<&str>) -> Option<Principal>;
+}
+
+impl<F: Fn(Option<&str>) -> Option<Principal> + Send + Sync> Authenticator for F {
+    fn authenticate(&self, token: Option<&str>) -> Option<Principal> {
+        self(token)
+    }
+}
+
+/// Bearer tokens sent as a header or, on WebSocket upgrades, as a subprotocol.
+pub(crate) fn bearer_tokens(headers: &HeaderMap) -> impl Iterator<Item = &str> {
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    let subprotocol = offered_protocols(headers)
+        .into_iter()
+        .find_map(|p| p.strip_prefix(WS_BEARER_PREFIX));
+    bearer.into_iter().chain(subprotocol)
 }
 
 pub(crate) fn offered_protocols(headers: &HeaderMap) -> Vec<&str> {

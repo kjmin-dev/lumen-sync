@@ -1,15 +1,20 @@
-import type {
-  PendingMutation,
-  ReplicaChange,
-  ReplicaMeta,
-  ReplicaState,
-  RowFields,
-  StoredRow,
+import {
+  parseShape,
+  type PendingMutation,
+  type ReplicaChange,
+  type ReplicaMeta,
+  type ReplicaState,
+  type RowFields,
+  type Shape,
+  type StoredRow,
 } from '@lumen-sync/core';
 import type { Database, PreparedStatement, SqlValue } from '@sqlite.org/sqlite-wasm';
 
-/** `PRAGMA user_version` of a replica database. Other versions are refused, never reinterpreted. */
-export const REPLICA_SCHEMA_VERSION = 1;
+/**
+ * `PRAGMA user_version` of a replica database. Version 1 is migrated in place; other versions are
+ * refused, never reinterpreted.
+ */
+export const REPLICA_SCHEMA_VERSION = 2;
 
 const SCHEMA = `
   CREATE TABLE replica_meta (
@@ -22,7 +27,9 @@ const SCHEMA = `
     next_mutation_id INTEGER NOT NULL,
     clock_wall_ms INTEGER NOT NULL,
     clock_logical INTEGER NOT NULL,
-    node_id INTEGER NOT NULL
+    node_id INTEGER NOT NULL,
+    shape_json TEXT,
+    view_id TEXT NOT NULL
   );
   CREATE TABLE replica_rows (
     table_name TEXT NOT NULL,
@@ -34,6 +41,11 @@ const SCHEMA = `
     mutation_id INTEGER PRIMARY KEY,
     mutation_json TEXT NOT NULL
   );`;
+
+/** Version 1 replicas synced every row, which is the unfiltered view. */
+const MIGRATE_1_TO_2 = `
+  ALTER TABLE replica_meta ADD COLUMN shape_json TEXT;
+  ALTER TABLE replica_meta ADD COLUMN view_id TEXT NOT NULL DEFAULT '';`;
 
 /** A stored replica that cannot be read back: wrong schema or corrupt contents. */
 export class ReplicaCorruptError extends Error {
@@ -58,6 +70,15 @@ function parse(json: SqlValue, what: string): unknown {
     return JSON.parse(text(json, what));
   } catch (cause) {
     throw new ReplicaCorruptError(`${what} is not valid JSON`, { cause });
+  }
+}
+
+function storedShape(json: SqlValue): Shape | null {
+  if (json === null) return null;
+  try {
+    return parseShape(parse(json, 'shape'));
+  } catch (cause) {
+    throw new ReplicaCorruptError('shape is not valid', { cause });
   }
 }
 
@@ -100,18 +121,20 @@ export class ReplicaDatabase {
     this.writeMeta = prepare(
       `INSERT OR REPLACE INTO replica_meta (id, client_id, authority_id, server_version,
          compacted_through, acked_mutation_id, next_mutation_id, clock_wall_ms, clock_logical,
-         node_id)
-       VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         node_id, shape_json, view_id)
+       VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
   }
 
   load(): ReplicaState | null {
     const [meta] = this.db.selectArrays(
       `SELECT client_id, authority_id, server_version, compacted_through, acked_mutation_id,
-         next_mutation_id, clock_wall_ms, clock_logical, node_id FROM replica_meta WHERE id = 1`,
+         next_mutation_id, clock_wall_ms, clock_logical, node_id, shape_json, view_id
+       FROM replica_meta WHERE id = 1`,
     );
     if (!meta) return null;
     const [clientId, authorityId, serverVersion, horizon, acked, next, wall, logical, node] = meta;
+    const [shape, viewId] = meta.slice(9);
     if (authorityId !== null && typeof authorityId !== 'string') {
       throw new ReplicaCorruptError('authority_id is not text');
     }
@@ -148,6 +171,8 @@ export class ReplicaDatabase {
         logical: int(logical ?? null, 'clock_logical'),
         nodeId: int(node ?? null, 'node_id'),
       },
+      shape: storedShape(shape ?? null),
+      viewId: text(viewId ?? null, 'view_id'),
       rows,
       pending,
     };
@@ -201,13 +226,13 @@ export class ReplicaDatabase {
   private migrate(): void {
     const [[version] = []] = this.db.selectArrays('PRAGMA user_version');
     if (version === REPLICA_SCHEMA_VERSION) return;
-    if (version !== 0) {
+    if (version !== 0 && version !== 1) {
       throw new ReplicaCorruptError(
         `replica schema ${String(version)} is not supported (expected ${REPLICA_SCHEMA_VERSION})`,
       );
     }
     this.db.transaction(() => {
-      this.db.exec(SCHEMA);
+      this.db.exec(version === 1 ? MIGRATE_1_TO_2 : SCHEMA);
       this.db.exec(`PRAGMA user_version = ${REPLICA_SCHEMA_VERSION}`);
     });
   }
@@ -239,6 +264,8 @@ export class ReplicaDatabase {
         meta.clock.wallMs,
         meta.clock.logical,
         meta.clock.nodeId,
+        meta.shape === null ? null : JSON.stringify(meta.shape),
+        meta.viewId,
       ])
       .stepReset();
   }

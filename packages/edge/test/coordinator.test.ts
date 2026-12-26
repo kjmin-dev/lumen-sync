@@ -221,8 +221,8 @@ describe('EdgeSyncCoordinator on Miniflare (workerd)', () => {
     const wsB = await openWs(wsUrlOf(open.url));
 
     // Subscribe both.
-    wsA.send(encodeFrame({ kind: 'pullRequest', clientId: 'ws-a', sinceVersion: 0 }));
-    wsB.send(encodeFrame({ kind: 'pullRequest', clientId: 'ws-b', sinceVersion: 0 }));
+    wsA.send(encodeFrame({ kind: 'pullRequest', clientId: 'ws-a', sinceVersion: 0, shape: null }));
+    wsB.send(encodeFrame({ kind: 'pullRequest', clientId: 'ws-b', sinceVersion: 0, shape: null }));
     expect((await nextFrame(wsA)).kind).toBe('pullDelta');
     expect((await nextFrame(wsB)).kind).toBe('pullDelta');
 
@@ -315,7 +315,9 @@ describe('EdgeSyncCoordinator on Miniflare (workerd)', () => {
 
     // Session bound violation -> error `session_bound` + close 1008.
     const closePromise = waitClose(wsA);
-    wsA.send(encodeFrame({ kind: 'pullRequest', clientId: 'impostor', sinceVersion: 0 }));
+    wsA.send(
+      encodeFrame({ kind: 'pullRequest', clientId: 'impostor', sinceVersion: 0, shape: null }),
+    );
     expect(await nextFrame(wsA)).toMatchObject({ kind: 'error', code: 'session_bound' });
     expect((await closePromise).code).toBe(1008);
 
@@ -334,6 +336,25 @@ describe('EdgeSyncCoordinator on Miniflare (workerd)', () => {
     expect((await badClose).code).toBe(1002);
 
     wsB.close(1000, 'done');
+  });
+
+  it('keeps every shape within the 8 KiB limit through a session, however it serializes', async () => {
+    // 2,000 fractions are 8 KiB of JSON, but 18 KiB as a structured clone of the array.
+    const shapes = [0.5, '한'.repeat(4), 1].map((value) => {
+      const list = Array<number | string>(typeof value === 'string' ? 500 : 2_000).fill(value);
+      return {
+        tables: [{ table: 'none', where: [{ field: 'n', op: 'in' as const, value: list }] }],
+      };
+    });
+    await Promise.all(
+      shapes.map(async (shape, index) => {
+        const ws = await openWs(wsUrlOf(open.url));
+        const clientId = `ws-large-shape-${index}`;
+        ws.send(encodeFrame({ kind: 'pullRequest', clientId, sinceVersion: 0, shape }));
+        expect(await nextFrame(ws)).toMatchObject({ kind: 'pullDelta', records: [] });
+        ws.close();
+      }),
+    );
   });
 
   it('never echoes the bearer subprotocol on WebSocket upgrade and enforces room limits', async () => {
@@ -448,6 +469,8 @@ describe('Hibernation-safe attachment recovery', () => {
       cursor: 1,
       deliveredMark: 1,
       rooms: ['room-alpha'],
+      principal: { subject: 'alice', claims: { team: 'blue' } },
+      shape: { tables: [{ table: 'docs', where: [] }] },
     };
     const roundTripped = structuredClone(attachment);
 

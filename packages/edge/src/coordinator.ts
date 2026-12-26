@@ -5,7 +5,9 @@ import {
   type PendingMutation,
   type PresenceState,
   type PullBundle,
+  parseShape,
   type PushReceipt,
+  type Shape,
   type SyncFrame,
   type SyncTransport,
   WS_PROTOCOL,
@@ -18,14 +20,16 @@ import {
 } from './authority.js';
 import {
   applyCorsHeaders,
+  authorized,
   corsAllowOrigin,
   type EdgeConfig,
   type EdgeEnv,
-  guardRequest,
+  guardOrigin,
   handlePreflight,
   offeredProtocols,
   readBinaryRequestBody,
   resolveConfig,
+  unauthorizedError,
 } from './config.js';
 import {
   binaryResponse,
@@ -36,8 +40,15 @@ import {
   unexpectedFrameError,
 } from './errors.js';
 import { validatePresence } from './lww.js';
+import { ANONYMOUS, type Principal, type SyncPolicy, validateShape } from './policy.js';
 
 export type { WsSessionAttachment };
+
+function readPrincipal(value: unknown): Principal {
+  if (typeof value !== 'object' || value === null) return ANONYMOUS;
+  const { subject, claims } = value as Partial<Principal>;
+  return { subject: typeof subject === 'string' ? subject : null, claims: claims ?? {} };
+}
 
 function readAttachment(ws: WebSocket): WsSessionAttachment {
   const raw: unknown = ws.deserializeAttachment();
@@ -50,7 +61,9 @@ function readAttachment(ws: WebSocket): WsSessionAttachment {
     const rooms = Array.isArray(rec['rooms'])
       ? rec['rooms'].filter((r): r is string => typeof r === 'string')
       : [];
-    return { sessionId, clientId, cursor, deliveredMark, rooms };
+    const shape = typeof rec['shape'] === 'string' ? parseShape(JSON.parse(rec['shape'])) : null;
+    const principal = readPrincipal(rec['principal']);
+    return { sessionId, clientId, cursor, deliveredMark, rooms, principal, shape };
   }
   return {
     sessionId: crypto.randomUUID(),
@@ -58,11 +71,24 @@ function readAttachment(ws: WebSocket): WsSessionAttachment {
     cursor: null,
     deliveredMark: null,
     rooms: [],
+    principal: ANONYMOUS,
+    shape: null,
   };
 }
 
+/**
+ * The shape is kept as JSON: a list of fractions takes more than twice its JSON size as a
+ * structured clone, which would put a shape within `MAX_SHAPE_BYTES` over the attachment limit.
+ */
 function saveAttachment(ws: WebSocket, state: WsSessionAttachment): void {
-  ws.serializeAttachment(state);
+  const shape = state.shape === null ? null : JSON.stringify(state.shape);
+  ws.serializeAttachment({ ...state, shape });
+}
+
+/** `serializeAttachment` throws when shape, rooms, and identity exceed its 16 KiB together. */
+function attachmentError(error: unknown): EdgeAuthorityError {
+  if (error instanceof EdgeAuthorityError) return error;
+  return new EdgeAuthorityError(413, 'limit_exceeded', 'the session state is too large to keep');
 }
 
 function safeSend(ws: WebSocket, bytes: Uint8Array<ArrayBuffer>): boolean {
@@ -108,26 +134,46 @@ export class EdgeSyncCoordinator extends DurableObject<EdgeEnv> implements SyncT
     this.config = resolveConfig(env);
   }
 
+  /**
+   * Mutator hooks and row-level authorization (`docs/design.md` §8). Override in a subclass; the
+   * default lets every caller write and read everything.
+   */
+  protected policy(): SyncPolicy | null {
+    return null;
+  }
+
+  /**
+   * Establishes who a request speaks for; `null` answers 401. Override in a subclass and verify a
+   * signed token: `bearerToken(request.headers)` reads it from the header or the WebSocket
+   * subprotocol. The default checks `LUMEN_SYNC_AUTH_TOKEN` and treats every caller as anonymous.
+   * A WebSocket session keeps the identity it was opened with until it closes.
+   */
+  protected authenticate(request: Request): Principal | null | Promise<Principal | null> {
+    return authorized(request.headers, this.config) ? ANONYMOUS : null;
+  }
+
   private getAuthority(): SqliteAuthority {
     if (this.authorityInstance === null) {
       this.authorityInstance = new SqliteAuthority(fromDurableObjectStorage(this.ctx.storage), {
         nodeId: this.config.nodeId,
         maxDriftMs: this.config.maxDriftMs,
         limits: this.config.limits,
+        policy: this.policy(),
       });
     }
     return this.authorityInstance;
   }
 
-  /** Direct RPC `push` matching `SyncTransport`. */
+  /** Direct RPC `push` matching `SyncTransport`. The caller vouches for `principal`. */
   async push(
     clientId: string,
     mutations: readonly PendingMutation[],
     authorityId: string | null,
+    principal: Principal = ANONYMOUS,
   ): Promise<PushReceipt> {
     const authority = this.getAuthority();
     const versionBefore = authority.currentVersion();
-    const receipt = authority.applyPush(clientId, mutations, authorityId);
+    const receipt = authority.applyPush(clientId, mutations, authorityId, Date.now(), principal);
     if (receipt.serverVersion > versionBefore) {
       this.broadcastDeltas(null);
     }
@@ -135,10 +181,17 @@ export class EdgeSyncCoordinator extends DurableObject<EdgeEnv> implements SyncT
     return receipt;
   }
 
-  /** Direct RPC `pull` matching `SyncTransport`. */
-  pull(clientId: string, sinceVersion: number): Promise<PullBundle> {
-    const authority = this.getAuthority();
-    return Promise.resolve(authority.pull(clientId, sinceVersion, this.config.maxPullRecords));
+  /** Direct RPC `pull` matching `SyncTransport`. The caller vouches for `principal`. */
+  pull(
+    clientId: string,
+    sinceVersion: number,
+    shape: Shape | null = null,
+    principal: Principal = ANONYMOUS,
+  ): Promise<PullBundle> {
+    const { maxPullRecords } = this.config;
+    return Promise.resolve(
+      this.getAuthority().pull(clientId, sinceVersion, maxPullRecords, shape, principal),
+    );
   }
 
   /** Purges tombstones committed before `committedBeforeMs` (defaults to `Date.now() - retention`). */
@@ -196,7 +249,14 @@ export class EdgeSyncCoordinator extends DurableObject<EdgeEnv> implements SyncT
       case 'pullRequest': {
         if (!this.bindClient(ws, state, frame.clientId, 'invalid_push')) return;
         state.cursor = frame.sinceVersion;
-        saveAttachment(ws, state);
+        state.shape = frame.shape;
+        try {
+          validateShape(frame.shape, this.config.limits);
+          saveAttachment(ws, state);
+        } catch (error: unknown) {
+          this.reject(ws, attachmentError(error));
+          return;
+        }
         this.streamDeltas(ws, state, true);
         return;
       }
@@ -205,7 +265,13 @@ export class EdgeSyncCoordinator extends DurableObject<EdgeEnv> implements SyncT
         const authority = this.getAuthority();
         const versionBefore = authority.currentVersion();
         try {
-          const receipt = authority.applyPush(frame.clientId, frame.mutations, frame.authorityId);
+          const receipt = authority.applyPush(
+            frame.clientId,
+            frame.mutations,
+            frame.authorityId,
+            Date.now(),
+            state.principal,
+          );
           if (!safeSend(ws, encodeFrame({ kind: 'pushAck', receipt }))) return;
           // Stream to the pusher immediately even if its writes lost every LWW comparison, so its
           // updated watermark still retires pending mutations.
@@ -243,7 +309,12 @@ export class EdgeSyncCoordinator extends DurableObject<EdgeEnv> implements SyncT
         }
         if (!state.rooms.includes(frame.state.room)) {
           state.rooms = [...state.rooms, frame.state.room];
-          saveAttachment(ws, state);
+          try {
+            saveAttachment(ws, state);
+          } catch (error: unknown) {
+            this.reject(ws, attachmentError(error));
+            return;
+          }
         }
         this.relayPresence(state.sessionId, frame.state);
         return;
@@ -297,12 +368,14 @@ export class EdgeSyncCoordinator extends DurableObject<EdgeEnv> implements SyncT
     }
 
     if (pathname === '/v1/sync' || pathname === '/v1/ws') {
-      guardRequest(request, this.config);
+      guardOrigin(request, this.config);
+      const principal = await this.authenticate(request);
+      if (principal === null) throw unauthorizedError();
       if (method === 'POST' && pathname === '/v1/sync') {
-        return this.handleHttpSync(request);
+        return this.handleHttpSync(request, principal);
       }
       if (method === 'GET' && pathname === '/v1/ws') {
-        return this.handleWebSocketUpgrade(request);
+        return this.handleWebSocketUpgrade(request, principal);
       }
       throw new EdgeAuthorityError(405, 'method_not_allowed', 'use POST /v1/sync or GET /v1/ws');
     }
@@ -310,19 +383,25 @@ export class EdgeSyncCoordinator extends DurableObject<EdgeEnv> implements SyncT
     throw new EdgeAuthorityError(404, 'not_found', 'no such route');
   }
 
-  private async handleHttpSync(request: Request): Promise<Response> {
+  private async handleHttpSync(request: Request, principal: Principal): Promise<Response> {
     const bytes = await readBinaryRequestBody(request, this.config.maxBodyBytes);
     const frame = decodeFrame(bytes);
-    const reply = await this.exchangeHttpFrame(frame);
+    const reply = await this.exchangeHttpFrame(frame, principal);
     return binaryResponse(encodeFrame(reply));
   }
 
-  private async exchangeHttpFrame(frame: SyncFrame): Promise<SyncFrame> {
+  private async exchangeHttpFrame(frame: SyncFrame, principal: Principal): Promise<SyncFrame> {
     const authority = this.getAuthority();
     switch (frame.kind) {
       case 'push': {
         const versionBefore = authority.currentVersion();
-        const receipt = authority.applyPush(frame.clientId, frame.mutations, frame.authorityId);
+        const receipt = authority.applyPush(
+          frame.clientId,
+          frame.mutations,
+          frame.authorityId,
+          Date.now(),
+          principal,
+        );
         if (receipt.serverVersion > versionBefore) {
           this.broadcastDeltas(null);
         }
@@ -330,7 +409,13 @@ export class EdgeSyncCoordinator extends DurableObject<EdgeEnv> implements SyncT
         return { kind: 'pushAck', receipt };
       }
       case 'pullRequest': {
-        const page = authority.pull(frame.clientId, frame.sinceVersion, this.config.maxPullRecords);
+        const page = authority.pull(
+          frame.clientId,
+          frame.sinceVersion,
+          this.config.maxPullRecords,
+          frame.shape,
+          principal,
+        );
         return {
           kind: 'pullDelta',
           serverVersion: page.serverVersion,
@@ -339,6 +424,7 @@ export class EdgeSyncCoordinator extends DurableObject<EdgeEnv> implements SyncT
           hasMore: page.hasMore ?? false,
           authorityId: page.authorityId ?? authority.authorityId(),
           compactedThrough: page.compactedThrough ?? 0,
+          viewId: page.viewId ?? '',
         };
       }
       case 'ping':
@@ -356,7 +442,7 @@ export class EdgeSyncCoordinator extends DurableObject<EdgeEnv> implements SyncT
     }
   }
 
-  private handleWebSocketUpgrade(request: Request): Response {
+  private handleWebSocketUpgrade(request: Request, principal: Principal): Response {
     const upgrade = request.headers.get('upgrade');
     if (!upgrade || upgrade.toLowerCase() !== 'websocket') {
       throw new EdgeAuthorityError(400, 'not_websocket', 'expected a WebSocket upgrade');
@@ -392,6 +478,8 @@ export class EdgeSyncCoordinator extends DurableObject<EdgeEnv> implements SyncT
       cursor: null,
       deliveredMark: null,
       rooms: [],
+      principal,
+      shape: null,
     });
 
     const headers = new Headers();
@@ -446,7 +534,13 @@ export class EdgeSyncCoordinator extends DurableObject<EdgeEnv> implements SyncT
     for (;;) {
       let page: PullBundle;
       try {
-        page = authority.pull(state.clientId, since, this.config.maxPullRecords);
+        page = authority.pull(
+          state.clientId,
+          since,
+          this.config.maxPullRecords,
+          state.shape,
+          state.principal,
+        );
       } catch (error: unknown) {
         state.cursor = null;
         saveAttachment(ws, state);
@@ -458,6 +552,12 @@ export class EdgeSyncCoordinator extends DurableObject<EdgeEnv> implements SyncT
       const news =
         page.records.length > 0 || hasMore || state.deliveredMark !== page.lastMutationId;
       if (!(news || (force && first))) {
+        // Nothing visible changed. The next commit need not scan these rows again; the replica
+        // catches up on the version with its next page.
+        if (page.serverVersion !== state.cursor) {
+          state.cursor = page.serverVersion;
+          saveAttachment(ws, state);
+        }
         return;
       }
 
@@ -469,6 +569,7 @@ export class EdgeSyncCoordinator extends DurableObject<EdgeEnv> implements SyncT
         hasMore,
         authorityId: page.authorityId ?? authority.authorityId(),
         compactedThrough: page.compactedThrough ?? 0,
+        viewId: page.viewId ?? '',
       };
       if (!safeSend(ws, encodeFrame(frame))) {
         return;

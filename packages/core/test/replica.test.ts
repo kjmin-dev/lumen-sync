@@ -112,6 +112,8 @@ describe('SyncEngine replica state', () => {
         nextMutationId: 3,
         // Both records' clocks were observed at t=12.
         clock: { wallMs: 12, logical: 1, nodeId: 1 },
+        shape: null,
+        viewId: '',
       },
     });
 

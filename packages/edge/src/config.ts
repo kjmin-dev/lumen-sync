@@ -266,7 +266,19 @@ export function authorized(headers: Headers, config: EdgeConfig): boolean {
   return false;
 }
 
-export function guardRequest(request: Request, config: EdgeConfig): void {
+export function unauthorizedError(): EdgeAuthorityError {
+  return new EdgeAuthorityError(401, 'unauthorized', 'missing or invalid bearer token');
+}
+
+/** The bearer token sent as a header or, on WebSocket upgrades, as a subprotocol. */
+export function bearerToken(headers: Headers): string | null {
+  const header = headers.get('authorization');
+  if (header !== null && header.startsWith('Bearer ')) return header.slice(7);
+  const offered = offeredProtocols(headers).find((p) => p.startsWith(WS_BEARER_PREFIX));
+  return offered?.slice(WS_BEARER_PREFIX.length) ?? null;
+}
+
+export function guardOrigin(request: Request, config: EdgeConfig): void {
   if (!originAllowed(request.headers, config, request.url)) {
     throw new EdgeAuthorityError(
       403,
@@ -274,9 +286,11 @@ export function guardRequest(request: Request, config: EdgeConfig): void {
       'origin is not allowed; add it to LUMEN_SYNC_CORS_ORIGINS',
     );
   }
-  if (!authorized(request.headers, config)) {
-    throw new EdgeAuthorityError(401, 'unauthorized', 'missing or invalid bearer token');
-  }
+}
+
+export function guardRequest(request: Request, config: EdgeConfig): void {
+  guardOrigin(request, config);
+  if (!authorized(request.headers, config)) throw unauthorizedError();
 }
 
 export function handlePreflight(request: Request, config: EdgeConfig): Response {

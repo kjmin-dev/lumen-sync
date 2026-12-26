@@ -29,9 +29,39 @@ const FIXTURES: Readonly<Record<string, SyncFrame>> = {
   },
   push_ack: {
     kind: 'pushAck',
-    receipt: { serverVersion: 9, lastMutationId: 2, appliedCount: 1, deduplicatedCount: 1 },
+    receipt: {
+      serverVersion: 9,
+      lastMutationId: 2,
+      appliedCount: 1,
+      deduplicatedCount: 1,
+      rejections: [
+        {
+          mutationId: 2,
+          table: 'issues',
+          rowId: 'iss-0',
+          reason: 'only the owner may delete an issue',
+        },
+      ],
+    },
   },
-  pull_request: { kind: 'pullRequest', sinceVersion: 7, clientId: 'client-b' },
+  pull_request: { kind: 'pullRequest', sinceVersion: 7, clientId: 'client-b', shape: null },
+  pull_request_shape: {
+    kind: 'pullRequest',
+    sinceVersion: 0,
+    clientId: 'client-b',
+    shape: {
+      tables: [
+        {
+          table: 'issues',
+          where: [
+            { field: 'done', op: 'eq', value: false },
+            { field: 'project', op: 'in', value: ['p-1', 'p-2'] },
+          ],
+        },
+        { table: 'labels', where: [] },
+      ],
+    },
+  },
   pull_delta: {
     kind: 'pullDelta',
     serverVersion: 9,
@@ -57,6 +87,7 @@ const FIXTURES: Readonly<Record<string, SyncFrame>> = {
     hasMore: true,
     authorityId: '5f0c2a9e41d84b7c9a1e3d6b8f2c4e10',
     compactedThrough: 4,
+    viewId: '8c5d1f0e2b7a9634',
   },
   presence: {
     kind: 'presence',
@@ -131,6 +162,27 @@ describe('LS frame codec parity with lumen_sync_core::SyncFrame', () => {
       [
         'numeric push authorityId',
         frameWith('{"kind":"push","clientId":"c","mutations":[],"authorityId":7}', 1),
+      ],
+      [
+        'missing viewId',
+        frameWith(
+          '{"kind":"pullDelta","serverVersion":1,"lastMutationId":0,"records":[],"hasMore":false,"authorityId":"a","compactedThrough":0}',
+          4,
+        ),
+      ],
+      [
+        'unknown shape op',
+        frameWith(
+          '{"kind":"pullRequest","sinceVersion":0,"clientId":"c","shape":{"tables":[{"table":"t","where":[{"field":"f","op":"like","value":"x"}]}]}}',
+          3,
+        ),
+      ],
+      [
+        'in without a list',
+        frameWith(
+          '{"kind":"pullRequest","sinceVersion":0,"clientId":"c","shape":{"tables":[{"table":"t","where":[{"field":"f","op":"in","value":"x"}]}]}}',
+          3,
+        ),
       ],
       ['error without code', frameWith('{"kind":"error","message":"x"}', 8)],
       [
