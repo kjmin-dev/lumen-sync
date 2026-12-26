@@ -22,7 +22,9 @@ fn fixtures() -> Vec<(&'static str, SyncFrame)> {
                         table: "issues".to_owned(),
                         row_id: "iss-1".to_owned(),
                         hlc: Hlc::new(1_764_590_000_000, 2, 101),
-                        patch: Some(json!({"title": "Wire parity", "done": false, "rank": 1.5})),
+                        // Keys are sorted, so the bytes are the same whether or not another crate in
+                        // the build (GPUI does) enables `serde_json/preserve_order`.
+                        patch: Some(json!({"done": false, "rank": 1.5, "title": "Wire parity"})),
                     },
                     MutationEnvelope {
                         client_id: "client-a".to_owned(),
