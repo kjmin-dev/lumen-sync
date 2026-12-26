@@ -28,9 +28,10 @@ jobs:
       - uses: actions/checkout@v7
       - uses: jdx/mise-action@v5
         with:
-          install_args: node actionlint shellcheck
+          install_args: node pnpm actionlint shellcheck
           cache_save: ${{ env.SAVE_CACHE }}
       - run: mise run check:docs
+      - run: mise run check:site
       - run: mise run check:workflows
 
   js:

@@ -17,5 +17,5 @@
   "access": "public",
   "baseBranch": "main",
   "updateInternalDependencies": "patch",
-  "ignore": ["@lumen-sync/console"]
+  "ignore": ["@lumen-sync/console", "@lumen-sync/deploy", "@lumen-sync/docs"]
 }

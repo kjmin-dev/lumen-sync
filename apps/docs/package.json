@@ -1,0 +1,26 @@
+{
+  "name": "@lumen-sync/docs",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "generate": "node scripts/generate.mjs",
+    "dev": "node scripts/generate.mjs && astro dev",
+    "build": "node scripts/generate.mjs && astro build",
+    "preview": "astro preview",
+    "typecheck": "tsrs --noEmit",
+    "test": "node --test \"test/*.test.mjs\""
+  },
+  "dependencies": {
+    "@astrojs/starlight": "^0.43.4",
+    "@lumen-sync/core": "workspace:*",
+    "@lumen-sync/edge": "workspace:*",
+    "@sqlite.org/sqlite-wasm": "catalog:",
+    "astro": "^7.5.3",
+    "starlight-llms-txt": "^0.12.0"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "tsrs": "catalog:",
+    "typescript": "catalog:"
+  }
+}
