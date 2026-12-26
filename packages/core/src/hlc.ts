@@ -14,12 +14,21 @@ export function compareHlc(a: HlcTimestamp, b: HlcTimestamp): number {
   return a.nodeId - b.nodeId;
 }
 
-function nextLogical(logical: number): number {
-  const next = logical + 1;
-  if (next > MAX_HLC_LOGICAL) {
-    throw new RangeError('HLC logical counter overflow');
+/**
+ * `nodeId`'s first clock after both `latest` and `physicalNowMs`, like the authority's `Hlc`. A
+ * full logical counter carries into the next millisecond. Failing instead would let one accepted
+ * clock with a full counter, up to the drift bound ahead, stop every replica that observed it.
+ */
+export function hlcAfter(
+  latest: HlcTimestamp,
+  physicalNowMs: number,
+  nodeId: number,
+): HlcTimestamp {
+  if (physicalNowMs > latest.wallMs) return { wallMs: physicalNowMs, logical: 0, nodeId };
+  if (latest.logical < MAX_HLC_LOGICAL) {
+    return { wallMs: latest.wallMs, logical: latest.logical + 1, nodeId };
   }
-  return next;
+  return { wallMs: latest.wallMs + 1, logical: 0, nodeId };
 }
 
 export class HlcClock {
@@ -33,15 +42,7 @@ export class HlcClock {
   }
 
   tick(physicalNowMs: number): HlcTimestamp {
-    if (physicalNowMs > this.current.wallMs) {
-      this.current = { wallMs: physicalNowMs, logical: 0, nodeId: this.current.nodeId };
-    } else {
-      this.current = {
-        wallMs: this.current.wallMs,
-        logical: nextLogical(this.current.logical),
-        nodeId: this.current.nodeId,
-      };
-    }
+    this.current = hlcAfter(this.current, physicalNowMs, this.current.nodeId);
     return this.current;
   }
 
@@ -69,16 +70,8 @@ export class HlcClock {
   }
 
   private merge(remote: HlcTimestamp, physicalNowMs: number): HlcTimestamp {
-    const nextWall = Math.max(physicalNowMs, this.current.wallMs, remote.wallMs);
-    let logical = 0;
-    if (nextWall === this.current.wallMs && nextWall === remote.wallMs) {
-      logical = nextLogical(Math.max(this.current.logical, remote.logical));
-    } else if (nextWall === this.current.wallMs) {
-      logical = nextLogical(this.current.logical);
-    } else if (nextWall === remote.wallMs) {
-      logical = nextLogical(remote.logical);
-    }
-    this.current = { wallMs: nextWall, logical, nodeId: this.current.nodeId };
+    const latest = compareHlc(this.current, remote) >= 0 ? this.current : remote;
+    this.current = hlcAfter(latest, physicalNowMs, this.current.nodeId);
     return this.current;
   }
 }

@@ -1,6 +1,7 @@
 import {
   compareHlc,
   type FieldValue,
+  hlcAfter,
   type HlcTimestamp,
   MAX_HLC_LOGICAL,
   type PendingMutation,
@@ -113,7 +114,7 @@ export function applyDelete(state: RowState, hlc: HlcTimestamp): boolean {
 
 /**
  * Advances the authority HLC after observing an untrusted client timestamp, enforcing
- * `maxDriftMs` and the 16-bit logical counter bound.
+ * `maxDriftMs`.
  */
 export function observeRemoteHlc(
   current: HlcTimestamp,
@@ -128,19 +129,8 @@ export function observeRemoteHlc(
       `clock drift exceeded maximum (${remote.wallMs - physicalNowMs} ms > ${maxDriftMs} ms)`,
     );
   }
-  const nextWall = Math.max(physicalNowMs, current.wallMs, remote.wallMs);
-  let nextLogical = 0;
-  if (nextWall === current.wallMs && nextWall === remote.wallMs) {
-    nextLogical = Math.max(current.logical, remote.logical) + 1;
-  } else if (nextWall === current.wallMs) {
-    nextLogical = current.logical + 1;
-  } else if (nextWall === remote.wallMs) {
-    nextLogical = remote.logical + 1;
-  }
-  if (nextLogical > MAX_HLC_LOGICAL) {
-    throw new EdgeAuthorityError(422, 'logical_overflow', 'logical counter overflow on HLC tick');
-  }
-  return { wallMs: nextWall, logical: nextLogical, nodeId: current.nodeId };
+  const latest = compareHlc(current, remote) >= 0 ? current : remote;
+  return hlcAfter(latest, physicalNowMs, current.nodeId);
 }
 
 function isFieldValue(value: unknown): value is FieldValue {

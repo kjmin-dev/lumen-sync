@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   type AuthoritativeDelta,
+  compareHlc,
   HlcClock,
   MAX_HLC_LOGICAL,
   PresenceRoom,
@@ -109,6 +110,26 @@ describe('SyncEngine optimistic mutators and authoritative rebase', () => {
     ).toThrow(RangeError);
   });
 
+  it('keeps accepting pages and writes after a peer’s clock with a full counter', () => {
+    const engine = new SyncEngine('client-a', 10);
+    const full = { wallMs: 60_000, logical: MAX_HLC_LOGICAL, nodeId: 99 };
+    engine.rebase(
+      {
+        serverVersion: 3,
+        lastMutationId: 0,
+        records: [
+          delta(1, 't-1', { n: 1 }, { hlc: full }),
+          delta(2, 't-2', { n: 2 }),
+          delta(3, 't-3', { n: 3 }),
+        ],
+      },
+      1_000,
+    );
+    expect(engine.queryTable('tasks')).toHaveLength(3);
+    const { hlc } = engine.mutate('tasks', 't-1', { n: 4 }, 1_001);
+    expect(compareHlc(hlc, full)).toBeGreaterThan(0);
+  });
+
   it('observes authoritative clocks so later local edits order after what the replica has seen', () => {
     const engine = new SyncEngine('client-a', 10);
     // The server accepted a write stamped ahead of this replica's lagging wall clock.
@@ -206,14 +227,16 @@ describe('HlcClock', () => {
     });
   });
 
-  it('throws on 16-bit logical overflow like the Rust authority', () => {
+  it('carries a full logical counter into the next millisecond, like the Rust authority', () => {
+    const full = { wallMs: 5_000, logical: MAX_HLC_LOGICAL, nodeId: 2 };
     const clock = new HlcClock(1, 5_000);
-    clock.observeAuthoritative({ wallMs: 5_000, logical: MAX_HLC_LOGICAL - 1, nodeId: 2 }, 0);
-    expect(clock.snapshot().logical).toBe(MAX_HLC_LOGICAL);
-    expect(() => clock.tick(5_000)).toThrow(RangeError);
-    expect(() =>
-      clock.observe({ wallMs: 5_000, logical: MAX_HLC_LOGICAL, nodeId: 2 }, 5_000),
-    ).toThrow(RangeError);
+    expect(clock.observe(full, 5_000)).toEqual({ wallMs: 5_001, logical: 0, nodeId: 1 });
+    expect(new HlcClock(1, 5_000, 1_000, MAX_HLC_LOGICAL).tick(4_000)).toEqual({
+      wallMs: 5_001,
+      logical: 0,
+      nodeId: 1,
+    });
+    expect(clock.tick(6_000)).toEqual({ wallMs: 6_000, logical: 0, nodeId: 1 });
   });
 });
 
