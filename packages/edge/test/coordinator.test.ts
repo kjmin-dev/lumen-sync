@@ -338,6 +338,25 @@ describe('EdgeSyncCoordinator on Miniflare (workerd)', () => {
     wsB.close(1000, 'done');
   });
 
+  it('keeps every shape within the 8 KiB limit through a session, however it serializes', async () => {
+    // 2,000 fractions are 8 KiB of JSON, but 18 KiB as a structured clone of the array.
+    const shapes = [0.5, '한'.repeat(4), 1].map((value) => {
+      const list = Array<number | string>(typeof value === 'string' ? 500 : 2_000).fill(value);
+      return {
+        tables: [{ table: 'none', where: [{ field: 'n', op: 'in' as const, value: list }] }],
+      };
+    });
+    await Promise.all(
+      shapes.map(async (shape, index) => {
+        const ws = await openWs(wsUrlOf(open.url));
+        const clientId = `ws-large-shape-${index}`;
+        ws.send(encodeFrame({ kind: 'pullRequest', clientId, sinceVersion: 0, shape }));
+        expect(await nextFrame(ws)).toMatchObject({ kind: 'pullDelta', records: [] });
+        ws.close();
+      }),
+    );
+  });
+
   it('never echoes the bearer subprotocol on WebSocket upgrade and enforces room limits', async () => {
     const ws = await openWs(wsUrlOf(secured.url), [WS_PROTOCOL, `${WS_BEARER_PREFIX}${TOKEN}`]);
     expect(ws.protocol).toBe(WS_PROTOCOL);

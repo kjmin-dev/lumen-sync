@@ -61,7 +61,7 @@ function readAttachment(ws: WebSocket): WsSessionAttachment {
     const rooms = Array.isArray(rec['rooms'])
       ? rec['rooms'].filter((r): r is string => typeof r === 'string')
       : [];
-    const shape = rec['shape'] ? parseShape(rec['shape']) : null;
+    const shape = typeof rec['shape'] === 'string' ? parseShape(JSON.parse(rec['shape'])) : null;
     const principal = readPrincipal(rec['principal']);
     return { sessionId, clientId, cursor, deliveredMark, rooms, principal, shape };
   }
@@ -76,8 +76,13 @@ function readAttachment(ws: WebSocket): WsSessionAttachment {
   };
 }
 
+/**
+ * The shape is kept as JSON: a list of fractions takes more than twice its JSON size as a
+ * structured clone, which would put a shape within `MAX_SHAPE_BYTES` over the attachment limit.
+ */
 function saveAttachment(ws: WebSocket, state: WsSessionAttachment): void {
-  ws.serializeAttachment(state);
+  const shape = state.shape === null ? null : JSON.stringify(state.shape);
+  ws.serializeAttachment({ ...state, shape });
 }
 
 /** `serializeAttachment` throws when shape, rooms, and identity exceed its 16 KiB together. */
@@ -304,7 +309,12 @@ export class EdgeSyncCoordinator extends DurableObject<EdgeEnv> implements SyncT
         }
         if (!state.rooms.includes(frame.state.room)) {
           state.rooms = [...state.rooms, frame.state.room];
-          saveAttachment(ws, state);
+          try {
+            saveAttachment(ws, state);
+          } catch (error: unknown) {
+            this.reject(ws, attachmentError(error));
+            return;
+          }
         }
         this.relayPresence(state.sessionId, frame.state);
         return;
