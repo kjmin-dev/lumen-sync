@@ -16,7 +16,8 @@ Needs React 19.
 import { SyncEngine, WebSocketSyncClient } from '@lumen-sync/core';
 import { SyncProvider, useMutate, useQuery } from '@lumen-sync/react';
 
-const engine = new SyncEngine(`client-${crypto.randomUUID()}`, 101);
+const [nodeId = 0] = crypto.getRandomValues(new Uint32Array(1));
+const engine = new SyncEngine(`client-${crypto.randomUUID()}`, nodeId);
 new WebSocketSyncClient(engine, { url: 'ws://127.0.0.1:4480/v1/ws' }).start();
 
 function Tasks() {
@@ -36,13 +37,15 @@ export const App = () => (
 );
 ```
 
-`useSyncStatus()` reports the unsent writes and the sync version, and `useConnection(client)` the state of a `WebSocketSyncClient`.
+`useSyncStatus()` reports the unsent writes and the sync version, and `useConnection(client)` reports the state of a `WebSocketSyncClient`.
 
 The client and the server are described in [`@lumen-sync/core`](https://github.com/kjmin-dev/lumen-sync/tree/main/packages/core#readme).
 
 ## More
 
-- [Overview and guides](https://github.com/kjmin-dev/lumen-sync#readme)
+- [Getting started](https://github.com/kjmin-dev/lumen-sync/blob/main/docs/getting-started.md)
+- [Permissions](https://github.com/kjmin-dev/lumen-sync/blob/main/docs/authorization.md) and [operation](https://github.com/kjmin-dev/lumen-sync/blob/main/docs/operations.md)
+- [API reference](https://github.com/kjmin-dev/lumen-sync/blob/main/docs/api.md)
 - [Consistency model, wire protocol, and limits](https://github.com/kjmin-dev/lumen-sync/blob/main/docs/design.md)
 
 MIT licensed.

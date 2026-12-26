@@ -19,6 +19,7 @@
 | `fixtures/wire`                                     | Byte-exact `LS` frames checked by both the Rust and TypeScript codecs                                                                          |
 | `fixtures/shapes.json`                              | Shape conditions and the rows they match, evaluated in both languages                                                                          |
 | `scripts/release.mjs`                               | Release checks and publishing, driven by `.changeset` and `release.yml`; see `docs/releasing.md`                                               |
+| `docs/*.md`                                         | User guides (getting started, authorization, operations) and the API reference: keep them true to options, exports, defaults, and error codes  |
 | `docs/design.md`                                    | Canonical consistency model, wire protocol, and authority storage rules                                                                        |
 
 ## Engineering invariants
