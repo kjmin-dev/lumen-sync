@@ -9,6 +9,9 @@ export default defineConfig({
           name: 'packages',
           include: ['packages/*/test/**/*.test.{ts,tsx}'],
           exclude: [...configDefaults.exclude, 'packages/{solid,svelte}/**'],
+          // `packages/edge` talks to a `workerd` process, which a busy machine can slow well past
+          // the default 5 s. No unit test asserts a duration.
+          testTimeout: 30_000,
         },
       },
       'packages/solid',
