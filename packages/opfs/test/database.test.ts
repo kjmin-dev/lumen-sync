@@ -76,6 +76,13 @@ async function scenario(onBatch: (changes: ReplicaChange[]) => void) {
   await syncOnce(engine, replacement);
   flush();
   expect(replacement.view('t').map((r) => r.id)).toContain('late');
+
+  // A shape is saved as soon as it is set, and again with the base it selected.
+  engine.setShape({ tables: [{ table: 't', where: [{ field: 'v', op: 'gte', value: 1 }] }] });
+  flush();
+  await syncOnce(engine, replacement);
+  flush();
+  expect(engine.queryTable('t').map((r) => r.id)).toEqual(['late']);
   return engine;
 }
 
@@ -90,7 +97,7 @@ describe('ReplicaDatabase', () => {
       batches += 1;
       expect(normalized(replica.load())).toEqual(normalized(reference));
     });
-    expect(batches).toBe(7);
+    expect(batches).toBe(9);
     expect(engine.getStatus()).toMatchObject({ pendingCount: 0, resyncing: null });
     expect(normalized(replica.load())).toEqual(normalized(engine.exportState()));
 
@@ -98,6 +105,31 @@ describe('ReplicaDatabase', () => {
     expect(restored.queryTable('t')).toEqual(engine.queryTable('t'));
     expect(restored.queryTable('u')).toEqual(engine.queryTable('u'));
     expect(restored.authorityId).toBe('auth-2');
+    replica.close();
+  });
+
+  it('migrates a version 1 replica, which synced every row', () => {
+    const db = openDb();
+    db.exec(`
+      CREATE TABLE replica_meta (id INTEGER PRIMARY KEY CHECK (id = 1), client_id TEXT NOT NULL,
+        authority_id TEXT, server_version INTEGER NOT NULL, compacted_through INTEGER NOT NULL,
+        acked_mutation_id INTEGER NOT NULL, next_mutation_id INTEGER NOT NULL,
+        clock_wall_ms INTEGER NOT NULL, clock_logical INTEGER NOT NULL, node_id INTEGER NOT NULL);
+      INSERT INTO replica_meta VALUES (1, 'c1', 'auth-1', 7, 0, 2, 3, 50, 1, 9);
+      CREATE TABLE replica_rows (table_name TEXT NOT NULL, row_id TEXT NOT NULL,
+        data_json TEXT NOT NULL, PRIMARY KEY (table_name, row_id)) WITHOUT ROWID;
+      INSERT INTO replica_rows VALUES ('t', 'a', '{"v":1}');
+      CREATE TABLE replica_pending (mutation_id INTEGER PRIMARY KEY, mutation_json TEXT NOT NULL);
+      PRAGMA user_version = 1;`);
+    const replica = new ReplicaDatabase(db);
+    expect(replica.load()).toMatchObject({
+      clientId: 'c1',
+      serverVersion: 7,
+      rows: [{ table: 't', rowId: 'a', data: { v: 1 } }],
+      shape: null,
+      viewId: '',
+    });
+    expect(db.selectArrays('PRAGMA user_version')).toEqual([[REPLICA_SCHEMA_VERSION]]);
     replica.close();
   });
 
