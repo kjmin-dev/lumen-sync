@@ -65,6 +65,24 @@ React, Solid, Vue, Svelte 바인딩은 provider 아래에서 같은 API(`useQuer
 
 GPUI 데스크톱 앱은 `lumen-sync-gpui`를 씁니다. `store.query("tasks", cx)`가 돌려주는 엔티티는 그 테이블의 행이 바뀔 때만 알림을 보냅니다. 네이티브 replica는 메모리에만 있으므로, 앱을 종료할 때 큐에 남아 있던 변경은 사라집니다.
 
+## 부분 동기화와 권한
+
+replica는 필요한 행만 구독하는 *shape*를 지정할 수 있고, 언제든 바꿀 수 있습니다.
+
+```ts
+engine.setShape({
+  tables: [{ table: 'issues', where: [{ field: 'done', op: 'eq', value: false }] }],
+});
+engine.onRejected(({ table, rowId, reason }) => toast(`${table}/${rowId}: ${reason}`));
+```
+
+서버의 정책(policy)은 사용자마다 무엇을 쓰고 읽을 수 있는지 정합니다. 각 변경을 허용, 수정, 거부할 수 있습니다. 거부된 변경은 만든 replica에서 롤백되고, 그 뒤에 쌓인 쓰기는 그대로 적용됩니다.
+
+- **Edge:** `EdgeSyncCoordinator`를 상속해 `policy()`와 `authenticate()`를 재정의하거나, `createD1Handler`에 `policy`와 `authenticate`를 넘깁니다.
+- **Rust:** `lumen-sync-server`를 라이브러리로 씁니다. 전체 예제는 [`examples/policy_server.rs`](crates/lumen-sync-server/examples/policy_server.rs)입니다. 빌드된 바이너리는 공유 토큰만 지원합니다.
+
+정확한 규칙과 정책이 다루지 않는 범위는 [설계 문서 §8](docs/design.md#8-shapes-and-authorization)을 참고하세요.
+
 ## 영속화
 
 브라우저에서는 `@lumen-sync/opfs`가 replica를 Origin Private File System의 SQLite에 저장합니다. 저장은 전용 Worker에서 수행됩니다. replica를 다시 열면 네트워크 왕복 없이 client id, 기본 행, 대기 큐, 시계가 바로 복원됩니다. 쓰기는 디스크에 확정된 뒤에만 push되며, 한 replica는 한 번에 한 탭에서만 열 수 있습니다.

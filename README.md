@@ -108,6 +108,48 @@ cx.observe(&tasks, |_, _, cx| cx.notify()).detach(); // in a view; render tasks.
 
 The native replica lives in memory: mutations still queued when the app quits are lost. GPUI has no stable release, so the crate pins the exact version `gpui-kit` 0.9 (and `@xds`) uses.
 
+## Partial sync and authorization
+
+A replica can subscribe to a _shape_, the rows it needs, and change it at any time:
+
+```ts
+engine.setShape({
+  tables: [
+    { table: 'issues', where: [{ field: 'done', op: 'eq', value: false }] },
+    { table: 'labels', where: [] },
+  ],
+});
+engine.onRejected(({ table, rowId, reason }) => toast(`${table}/${rowId}: ${reason}`));
+```
+
+On the authority, a policy decides what each identity may write and read. It can accept, rewrite, or reject every mutation. A rejected one rolls back on the replica that made it, and the writes queued behind it still go through:
+
+```ts
+import { bearerToken, EdgeSyncCoordinator, type SyncPolicy } from '@lumen-sync/edge';
+
+const policy: SyncPolicy = {
+  revision: '1', // change it when audience or scopes change
+  authorize: ({ subject }, { patch, current }) => {
+    if (current && current.owner !== subject) return { action: 'reject', reason: 'not yours' };
+    if (current || !patch) return { action: 'accept' };
+    return { action: 'rewrite', patch: { ...patch, owner: subject } };
+  },
+  audience: (_table, _rowId, fields) => (fields.public ? 'everyone' : [String(fields.owner)]),
+};
+
+export class Coordinator extends EdgeSyncCoordinator {
+  protected override policy() {
+    return policy;
+  }
+  protected override async authenticate(request: Request) {
+    const user = await verifyJwt(bearerToken(request.headers)); // yours
+    return user && { subject: user.id, claims: {} };
+  }
+}
+```
+
+In Rust, embed `lumen-sync-server` as a library: [`examples/policy_server.rs`](crates/lumen-sync-server/examples/policy_server.rs) is a complete server with identities and a policy. The prebuilt binary has a shared token only. See [docs/design.md §8](docs/design.md#8-shapes-and-authorization) for the exact rules and what policies do not cover.
+
 ## Persistence
 
 In the browser, `@lumen-sync/opfs` keeps a replica in SQLite on the Origin Private File System. A dedicated worker does the writing. On reopen, the replica comes back with its client id, base rows, pending queue, and clock, before any network round trip. Writes are pushed only after they are durable, and one replica is open in one tab at a time.

@@ -17,6 +17,7 @@
 | `packages/solid`, `packages/vue`, `packages/svelte` | The same bindings for Solid 2, Vue 3, and Svelte 5. All four wrappers run `packages/core/test/bindings.suite.ts`                               |
 | `apps/console`                                      | `@lumen-sync/console`: split-screen network partition and rebase playground                                                                    |
 | `fixtures/wire`                                     | Byte-exact `LS` frames checked by both the Rust and TypeScript codecs                                                                          |
+| `fixtures/shapes.json`                              | Shape conditions and the rows they match, evaluated in both languages                                                                          |
 | `docs/design.md`                                    | Canonical consistency model, wire protocol, and authority storage rules                                                                        |
 
 ## Engineering invariants
@@ -29,6 +30,8 @@
 6. **Zero `unsafe` Rust and zero `any` TypeScript.** Enforced by Cargo workspace lints and `oxlint`.
 7. **Durable before pushed, rebuilt before resent.** A persisted replica pushes only mutations its `ReplicaStore` has confirmed (`pushableMutations`), and each store `write` is one atomic batch. During an `authority` resync, nothing is pushed until the complete page renumbers the queue. A rebuilt base replaces the visible one only on a complete page (see `docs/design.md` §6).
 8. **Unchanged rows never re-render.** `queryTable` (and the native `SyncEngine::query`) returns the same reference until a table's visible content changes, and every binding notifies only on a new reference.
+9. **Refused, not stuck.** A mutation the policy rejects advances the watermark and changes no row, so it can never block the queue behind it. A policy failure rolls back the whole push instead.
+10. **No unreadable row leaves the authority.** Every page is filtered by the principal's scopes and the shape, ids included; only a scope that could read a row learns of its removal. The Rust and TypeScript policies must agree: `policy.suite.ts` runs on every host, and `fixtures/shapes.json` in both languages (see `docs/design.md` §8).
 
 ## Commands
 
