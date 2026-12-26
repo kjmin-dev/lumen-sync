@@ -103,7 +103,7 @@ function defaultSocket(url: string, protocols: string[]): WebSocketLike {
 
 /**
  * Keeps a `SyncEngine` subscribed to the authority over one multiplexed WebSocket
- * (`GET /v1/ws`): local writes are pushed as soon as they are made, authoritative deltas are
+ * (`GET /v1/ws`): local writes are pushed at the end of the turn that made them, authoritative deltas are
  * rebased as soon as any replica commits, and `presence` frames are shared with the other
  * sessions in a room.
  *
@@ -134,6 +134,7 @@ export class WebSocketSyncClient {
   private readonly now: () => number;
 
   private started = false;
+  private flushScheduled = false;
   private socket: WebSocketLike | null = null;
   /** Highest mutation id sent on the current socket, under numbering `sentEpoch`. */
   private sentThrough = 0;
@@ -277,8 +278,21 @@ export class WebSocketSyncClient {
       this.connect();
       return;
     }
-    this.flushPending();
+    this.scheduleFlush();
   };
+
+  /**
+   * Pushes at the end of the current turn, so writes made together share a frame, and with it one
+   * transaction on the authority and one page to every peer.
+   */
+  private scheduleFlush(): void {
+    if (this.flushScheduled || this.engine.getStatus().pendingCount === 0) return;
+    this.flushScheduled = true;
+    queueMicrotask(() => {
+      this.flushScheduled = false;
+      if (this.started) this.flushPending();
+    });
+  }
 
   private connect(): void {
     this.update({ connection: 'connecting' });

@@ -196,6 +196,52 @@ function buildSnapshot(
   return unchanged ? prev : Object.freeze(next);
 }
 
+/** More changed rows than this and a snapshot is rebuilt instead of patched. */
+const MAX_PATCHED_ROWS = 64;
+
+/** Index of the first row whose id is not below `id`. */
+function lowerBound(rows: readonly Row[], id: string): number {
+  let low = 0;
+  let high = rows.length;
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    const row = rows[middle];
+    if (row !== undefined && row.id < id) low = middle + 1;
+    else high = middle;
+  }
+  return low;
+}
+
+/**
+ * `buildSnapshot` for when only the rows in `changed` can differ from `prev`: the others are
+ * neither compared nor sorted again.
+ */
+function patchSnapshot(
+  rows: ReadonlyMap<string, RowFields> | undefined,
+  prev: readonly Row[],
+  changed: ReadonlySet<string>,
+): readonly Row[] {
+  let next: Row[] | null = null;
+  // Positions are found in the copy, so earlier insertions and removals are accounted for.
+  for (const id of changed) {
+    const current: readonly Row[] = next ?? prev;
+    const index = lowerBound(current, id);
+    const found = current[index];
+    const old = found?.id === id ? found : undefined;
+    const fields = rows?.get(id);
+    if (fields === undefined) {
+      if (old === undefined) continue;
+      next ??= [...prev];
+      next.splice(index, 1);
+    } else if (old === undefined || !sameRow(old, id, fields)) {
+      next ??= [...prev];
+      next.splice(index, old === undefined ? 0 : 1, Object.freeze({ ...fields, id }));
+    }
+  }
+  if (next === null) return prev;
+  return next.length === 0 ? EMPTY_ROWS : Object.freeze(next);
+}
+
 interface Resync {
   readonly reason: ResyncReason;
   readonly staging: TableMap;
@@ -205,12 +251,17 @@ interface Resync {
   horizon: number;
 }
 
-function setRow(target: TableMap, table: string, rowId: string, data: RowFields | null): void {
+function tableOf(target: TableMap, table: string): Map<string, RowFields> {
   let rows = target.get(table);
   if (!rows) {
     rows = new Map();
     target.set(table, rows);
   }
+  return rows;
+}
+
+function setRow(target: TableMap, table: string, rowId: string, data: RowFields | null): void {
+  const rows = tableOf(target, table);
   if (data === null) rows.delete(rowId);
   else rows.set(rowId, Object.freeze({ ...data }));
 }
@@ -280,7 +331,8 @@ export class SyncEngine {
   private storageError: string | null = null;
   private statusSnapshot: SyncStatus;
   private readonly snapshots = new Map<string, readonly Row[]>();
-  private readonly dirtyTables = new Set<string>();
+  /** Rows changed since a table's snapshot was built; `null` when any of them may have. */
+  private readonly dirtyRows = new Map<string, Set<string> | null>();
   private readonly listeners = new Set<() => void>();
   private readonly rejectionListeners = new Set<(rejection: MutationRejection) => void>();
   private reportedRejection = 0;
@@ -517,7 +569,7 @@ export class SyncEngine {
     this.nextMutationId += 1;
     this.pending.push(entry);
     applyRowPatch(this.projectedTables, table, rowId, entry.patch);
-    this.dirtyTables.add(table);
+    this.markDirty(table, rowId);
     const seq = this.record({ kind: 'mutate', mutation: entry, meta: this.meta() });
     if (seq !== null) this.pendingSeq.set(entry.mutationId, seq);
     this.emit();
@@ -599,9 +651,10 @@ export class SyncEngine {
     if (bundle.authorityId !== undefined) this.authority = bundle.authorityId;
     if (bundle.viewId !== undefined) this.viewId = bundle.viewId;
     this.compactedThrough = Math.max(this.compactedThrough, horizon);
-    if (bundle.hasMore !== true) this.acknowledge(bundle.lastMutationId, receivedAtMs);
+    const retired =
+      bundle.hasMore === true ? [] : this.acknowledge(bundle.lastMutationId, receivedAtMs);
     this.serverVersion = Math.max(this.serverVersion, bundle.serverVersion);
-    this.recomputeProjection();
+    this.reprojectRows([...fresh, ...retired]);
     this.record({
       kind: 'rebase',
       upserts,
@@ -619,10 +672,15 @@ export class SyncEngine {
    */
   queryTable(table: string): readonly Row[] {
     const cached = this.snapshots.get(table);
-    if (cached && !this.dirtyTables.has(table)) return cached;
-    const next = buildSnapshot(this.projectedTables.get(table), cached ?? EMPTY_ROWS);
+    const changed = this.dirtyRows.get(table);
+    if (cached && changed === undefined) return cached;
+    const rows = this.projectedTables.get(table);
+    const next =
+      cached && changed && changed.size <= MAX_PATCHED_ROWS
+        ? patchSnapshot(rows, cached, changed)
+        : buildSnapshot(rows, cached ?? EMPTY_ROWS);
     this.snapshots.set(table, next);
-    this.dirtyTables.delete(table);
+    this.dirtyRows.delete(table);
     return next;
   }
 
@@ -726,20 +784,19 @@ export class SyncEngine {
     for (const rec of records) this.clock.observeAuthoritative(rec.hlc, receivedAtMs);
   }
 
-  /** Retires pending mutations up to the authority's watermark for this client. */
-  private acknowledge(lastMutationId: number, receivedAtMs: number): void {
+  /** Retires and returns pending mutations up to the authority's watermark for this client. */
+  private acknowledge(lastMutationId: number, receivedAtMs: number): readonly PendingMutation[] {
     this.ackedMutationId = Math.max(this.ackedMutationId, lastMutationId);
     // Ids the authority acknowledged but this replica never issued (a reused clientId) must not
     // be issued again: they would be discarded as retries.
     this.nextMutationId = Math.max(this.nextMutationId, this.ackedMutationId + 1);
-    const oldestAcked = this.pending.find((m) => m.mutationId <= this.ackedMutationId);
-    if (oldestAcked) {
-      this.lastRebaseLagMs = Math.max(0, receivedAtMs - oldestAcked.hlc.wallMs);
-    }
-    this.pending = this.pending.filter((m) => m.mutationId > this.ackedMutationId);
-    for (const id of this.pendingSeq.keys()) {
-      if (id <= this.ackedMutationId) this.pendingSeq.delete(id);
-    }
+    const retired = this.pending.filter((m) => m.mutationId <= this.ackedMutationId);
+    const [oldest] = retired;
+    if (!oldest) return retired;
+    this.lastRebaseLagMs = Math.max(0, receivedAtMs - oldest.hlc.wallMs);
+    this.pending = this.pending.slice(retired.length);
+    for (const m of retired) this.pendingSeq.delete(m.mutationId);
+    return retired;
   }
 
   private meta(): ReplicaMeta {
@@ -778,9 +835,43 @@ export class SyncEngine {
     for (const m of this.pending) {
       applyRowPatch(next, m.table, m.rowId, m.patch);
     }
-    for (const table of this.projectedTables.keys()) this.dirtyTables.add(table);
-    for (const table of next.keys()) this.dirtyTables.add(table);
+    for (const table of this.projectedTables.keys()) this.dirtyRows.set(table, null);
+    for (const table of next.keys()) this.dirtyRows.set(table, null);
     this.projectedTables = next;
+  }
+
+  /**
+   * Projects only `keys` again: base row first, then what is still pending for it. A page touches
+   * few rows of a large replica, and the others keep their projection.
+   */
+  private reprojectRows(keys: Iterable<RowKey>): void {
+    const touched = new Map<string, Set<string>>();
+    for (const { table, rowId } of keys) {
+      let ids = touched.get(table);
+      if (!ids) {
+        ids = new Set();
+        touched.set(table, ids);
+      }
+      if (ids.has(rowId)) continue;
+      ids.add(rowId);
+      this.markDirty(table, rowId);
+      const base = this.baseTables.get(table)?.get(rowId);
+      if (base === undefined) this.projectedTables.get(table)?.delete(rowId);
+      // Row objects are frozen and replaced rather than mutated, so they can be shared.
+      else tableOf(this.projectedTables, table).set(rowId, base);
+    }
+    if (touched.size === 0) return;
+    for (const m of this.pending) {
+      if (touched.get(m.table)?.has(m.rowId) === true) {
+        applyRowPatch(this.projectedTables, m.table, m.rowId, m.patch);
+      }
+    }
+  }
+
+  private markDirty(table: string, rowId: string): void {
+    const changed = this.dirtyRows.get(table);
+    if (changed === undefined) this.dirtyRows.set(table, new Set([rowId]));
+    else changed?.add(rowId);
   }
 
   private computeStatus(): SyncStatus {
@@ -815,11 +906,7 @@ export class SyncEngine {
 }
 
 function applyRowPatch(target: TableMap, table: string, rowId: string, patch: RowFields | null) {
-  let rows = target.get(table);
-  if (!rows) {
-    rows = new Map();
-    target.set(table, rows);
-  }
+  const rows = tableOf(target, table);
   if (patch === null) {
     rows.delete(rowId);
     return;

@@ -249,6 +249,69 @@ function seen(rooms: PresenceRoom, now: number, room?: string): string[] {
   return rooms.activePeers(now, room).map((p) => `${p.room}/${p.clientId}`);
 }
 
+/** Deterministic pseudo-random integers (mulberry32), so a failure can be repeated. */
+function randomInts(seed: number): (below: number) => number {
+  let state = seed;
+  return (below) => {
+    state = (state + 0x6d2b79f5) | 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) % below;
+  };
+}
+
+describe('incremental projection', () => {
+  const tables = ['a', 'b'];
+
+  it.each([1, 2, 3, 4, 5, 6])('equals a projection built from nothing (seed %i)', (seed) => {
+    const int = randomInts(seed);
+    const engine = new SyncEngine('c1', 7);
+    const patch = () => (int(4) === 0 ? null : { [`f${int(3)}`]: int(3) });
+    let version = 0;
+    let acked = 0;
+    for (let step = 0; step < 400; step += 1) {
+      const before = new Map(tables.map((t) => [t, engine.queryTable(t)]));
+      // Several changes can pile up before anyone looks, sometimes too many to patch one by one.
+      for (let burst = int(12) === 0 ? 90 : 1 + int(3); burst > 0; burst -= 1) {
+        if (int(3) > 0) {
+          engine.mutate(`${tables[int(2)]}`, `r${int(120)}`, patch(), 1_000 + step);
+          continue;
+        }
+        const rows = new Map<string, AuthoritativeDelta>();
+        for (let n = int(4); n > 0; n -= 1) {
+          version += 1;
+          const table = `${tables[int(2)]}`;
+          const data = patch();
+          const rowId = `r${int(120)}`;
+          const extra = { table, deleted: data === null };
+          rows.delete(`${table}/${rowId}`);
+          rows.set(`${table}/${rowId}`, delta(version, rowId, data ?? {}, extra));
+        }
+        const hasMore = int(4) === 0;
+        const issued = engine.pendingMutations().at(-1)?.mutationId ?? acked;
+        if (!hasMore) acked += int(issued - acked + 1);
+        const records = [...rows.values()];
+        engine.rebase({ serverVersion: version, lastMutationId: acked, records, hasMore });
+      }
+
+      const rebuilt = SyncEngine.restore(engine.exportState());
+      for (const table of tables) {
+        const now = engine.queryTable(table);
+        expect(now).toEqual(rebuilt.queryTable(table));
+        // Equal content keeps its reference, for the table and for every row.
+        const old = before.get(table) ?? [];
+        expect(now === old).toBe(JSON.stringify(now) === JSON.stringify(old));
+        const byId = new Map(old.map((row) => [row.id, row]));
+        const copied = now.filter((row) => {
+          const was = byId.get(row.id);
+          return was !== undefined && was !== row && JSON.stringify(was) === JSON.stringify(row);
+        });
+        expect(copied).toEqual([]);
+      }
+    }
+  });
+});
+
 describe('PresenceRoom', () => {
   it('expires stale presence peers', () => {
     const rooms = new PresenceRoom(2_000);
