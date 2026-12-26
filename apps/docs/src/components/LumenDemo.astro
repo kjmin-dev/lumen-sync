@@ -1,0 +1,77 @@
+---
+// Two devices and their authority. The markup is static; `demo/element.ts` runs it once it is
+// near the screen, so that SQLite is only downloaded by those who get to see it.
+import '../styles/demo.css';
+
+const devices = ['laptop', 'phone'];
+---
+
+<lumen-demo class="not-content" inert>
+  <div class="controls">
+    <button type="button" data-play>Play an offline edit</button>
+    <p data-status aria-live="polite">
+      Or edit the tasks yourself. Switch a device offline first to see the merge.
+    </p>
+  </div>
+  <div class="devices">
+    {
+      devices.map((device) => (
+        <section data-device={device} aria-label={device}>
+          <header>
+            <h2>{device}</h2>
+            <span data-unsent class="unsent-count" />
+            <label>
+              <span data-state>Online</span>
+              <input type="checkbox" role="switch" checked data-online />
+            </label>
+          </header>
+          <ul />
+          <form>
+            <input
+              type="text"
+              placeholder="New task"
+              maxlength="60"
+              aria-label={`New task on the ${device}`}
+            />
+            <button type="submit">Add</button>
+          </form>
+        </section>
+      ))
+    }
+  </div>
+  <section class="authority" aria-label="authority">
+    <header>
+      <h2>Authority</h2>
+      <span>what its SQLite database holds</span>
+    </header>
+    <table>
+      <thead>
+        <tr><th>title</th><th>done</th><th>version</th></tr>
+      </thead>
+      <tbody data-stored></tbody>
+    </table>
+  </section>
+</lumen-demo>
+
+<script>
+  class LumenDemo extends HTMLElement {
+    connectedCallback() {
+      const observer = new IntersectionObserver(
+        (entries) => {
+          if (!entries.some((entry) => entry.isIntersecting)) return;
+          observer.disconnect();
+          import('../demo/element.js')
+            .then(({ start }) => start(this))
+            .catch((error: unknown) => {
+              console.error(error);
+              const status = this.querySelector('[data-status]');
+              if (status) status.textContent = 'The demo could not start in this browser.';
+            });
+        },
+        { rootMargin: '300px' },
+      );
+      observer.observe(this);
+    }
+  }
+  customElements.define('lumen-demo', LumenDemo);
+</script>

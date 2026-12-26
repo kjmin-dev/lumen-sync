@@ -1,0 +1,6 @@
+.astro/
+dist/
+.wrangler/
+
+# Written by scripts/generate.mjs from docs/*.md.
+src/content/docs/*.md

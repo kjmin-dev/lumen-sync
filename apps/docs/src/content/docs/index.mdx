@@ -1,0 +1,72 @@
+---
+title: Lumen Sync
+description: Local-first sync for web and native apps. Writes apply at once, work offline, and are merged by one authority on SQLite or Cloudflare.
+template: splash
+hero:
+  tagline: Local-first sync for web and native apps. Writes apply at once, work offline, and merge when the connection is back.
+  actions:
+    - text: Get started
+      link: /getting-started/
+      icon: right-arrow
+    - text: GitHub
+      link: https://github.com/kjmin-dev/lumen-sync
+      icon: external
+      variant: minimal
+---
+
+import { Card, CardGrid } from '@astrojs/starlight/components';
+import LumenDemo from '../../components/LumenDemo.astro';
+
+<LumenDemo />
+
+<div class="demo-caption">
+  This runs in your browser alone. The devices use `SyncEngine` from `@lumen-sync/core`, and the
+  authority is the one of `@lumen-sync/edge`, on SQLite. Only the network is simulated.
+</div>
+
+## In your app
+
+```tsx
+function Tasks() {
+  const tasks = useQuery('tasks'); // renders again only when a task changed
+  const mutate = useMutate(); // applies at once, online or not
+
+  return tasks.map(({ id, title, done }) => (
+    <label key={id}>
+      <input
+        type="checkbox"
+        checked={done === true}
+        onChange={() => mutate('tasks', id, { done: !done })}
+      />
+      {String(title)}
+    </label>
+  ));
+}
+```
+
+The same functions exist for React, Solid, Vue, and Svelte. [Build the whole app](/getting-started/).
+
+<CardGrid>
+  <Card title="Works offline" icon="cloud-download">
+    Every client keeps its own copy of the data and a queue of unsent writes. With
+    `@lumen-sync/opfs`, both survive reloads in the browser.
+  </Card>
+  <Card title="Merges field by field" icon="random">
+    Two people can change different fields of one row. For the same field the later write wins, in
+    whatever order the writes arrive.
+  </Card>
+  <Card title="Your server or Cloudflare" icon="seti:db">
+    One Rust binary with a SQLite file, or a Durable Object or D1 in your Cloudflare account.
+    Clients work with either.
+  </Card>
+  <Card title="The server has the last word" icon="approve-check">
+    A policy accepts, rewrites, or rejects each write, and decides who receives which rows. A
+    rejected write is undone where it was made.
+  </Card>
+</CardGrid>
+
+Lumen Sync is in alpha: APIs, the wire protocol, and storage schemas may still change between versions.
+
+## For coding agents
+
+[llms.txt](/llms.txt) lists the documentation. [llms-full.txt](/llms-full.txt) is all of it in one file, and every guide is also available as Markdown, for example [/getting-started.md](/getting-started.md).

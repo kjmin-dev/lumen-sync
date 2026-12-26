@@ -1,0 +1,16 @@
+// The site on Cloudflare Workers, as static assets only: no Worker script runs.
+{
+  "name": "lumen-sync-docs",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "./dist",
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "404-page",
+  },
+  // A deployment creates the DNS record and the certificate. The zone must be in the same
+  // Cloudflare account. In a fork, put a hostname of your own here.
+  "routes": [{ "pattern": "lumen-sync.studiocyf.app", "custom_domain": true }],
+  "workers_dev": false,
+  "preview_urls": false,
+  // Wrangler takes the account from CLOUDFLARE_ACCOUNT_ID; keep account_id out of this file.
+}

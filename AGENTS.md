@@ -16,6 +16,7 @@
 | `packages/react`                                    | `@lumen-sync/react`: `useSyncExternalStore` bindings with referentially stable query snapshots, plus `useConnection`                           |
 | `packages/solid`, `packages/vue`, `packages/svelte` | The same bindings for Solid 2, Vue 3, and Svelte 5. All four wrappers run `packages/core/test/bindings.suite.ts`                               |
 | `apps/console`                                      | `@lumen-sync/console`: split-screen network partition and rebase playground                                                                    |
+| `apps/docs`                                         | `@lumen-sync/docs`: the documentation site, generated from `docs/*.md`, with a demo that runs client and authority in the browser              |
 | `fixtures/wire`                                     | Byte-exact `LS` frames checked by both the Rust and TypeScript codecs                                                                          |
 | `fixtures/shapes.json`                              | Shape conditions and the rows they match, evaluated in both languages                                                                          |
 | `scripts/release.mjs`                               | Release checks and publishing, driven by `.changeset` and `release.yml`; see `docs/releasing.md`                                               |
@@ -37,14 +38,15 @@
 
 ## Commands
 
-| Task                        | Command                    |
-| --------------------------- | -------------------------- |
-| Install JS dependencies     | `mise run install`         |
-| Format Rust and TypeScript  | `mise run fmt`             |
-| Run all CI checks locally   | `mise run check`           |
-| Run only Rust checks        | `mise run check:rust`      |
-| Run only TypeScript checks  | `mise run check:js`        |
-| Run TS ↔ Rust e2e suite     | `mise run check:e2e`       |
-| Measure design timing gates | `mise run bench`           |
-| Verify Markdown links       | `mise run check:docs`      |
-| Validate GitHub workflows   | `mise run check:workflows` |
+| Task                          | Command                    |
+| ----------------------------- | -------------------------- |
+| Install JS dependencies       | `mise run install`         |
+| Format Rust and TypeScript    | `mise run fmt`             |
+| Run all CI checks locally     | `mise run check`           |
+| Run only Rust checks          | `mise run check:rust`      |
+| Run only TypeScript checks    | `mise run check:js`        |
+| Run TS ↔ Rust e2e suite       | `mise run check:e2e`       |
+| Measure design timing gates   | `mise run bench`           |
+| Verify Markdown links         | `mise run check:docs`      |
+| Build and check the docs site | `mise run check:site`      |
+| Validate GitHub workflows     | `mise run check:workflows` |

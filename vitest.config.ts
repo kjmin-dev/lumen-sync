@@ -7,7 +7,7 @@ export default defineConfig({
       {
         test: {
           name: 'packages',
-          include: ['packages/*/test/**/*.test.{ts,tsx}'],
+          include: ['packages/*/test/**/*.test.{ts,tsx}', 'apps/docs/test/*.test.ts'],
           exclude: [...configDefaults.exclude, 'packages/{solid,svelte}/**'],
           // `packages/edge` talks to a `workerd` process, which a busy machine can slow well past
           // the default 5 s. No unit test asserts a duration.

@@ -29,7 +29,7 @@
 
 ## 문서
 
-문서는 영어로 되어 있습니다.
+[lumen-sync.studiocyf.app](https://lumen-sync.studiocyf.app)에서 모두 볼 수 있고, 브라우저에서 바로 써 보는 데모와 코딩 에이전트용 [llms.txt](https://lumen-sync.studiocyf.app/llms.txt)도 있습니다. 문서는 영어로 되어 있습니다.
 
 - [시작하기](docs/getting-started.md): 오프라인에서도 동작하는 공유 할 일 목록을 React로 만듭니다.
 - [Shape, 인증, 권한](docs/authorization.md): 누가 어떤 행을 받고 수정할 수 있는지 정합니다.

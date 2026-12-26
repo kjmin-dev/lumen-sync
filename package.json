@@ -16,6 +16,8 @@
     "fmt": "oxfmt",
     "fmt:check": "oxfmt --check",
     "dev:console": "pnpm --filter @lumen-sync/console dev",
+    "dev:docs": "pnpm --filter @lumen-sync/docs dev",
+    "deploy:docs": "pnpm --filter @lumen-sync/deploy exec wrangler deploy --cwd ../../apps/docs",
     "changeset": "changeset",
     "version-packages": "changeset version && node scripts/release.mjs sync-cargo && pnpm install --lockfile-only && oxfmt",
     "release:check": "node scripts/release.mjs check",

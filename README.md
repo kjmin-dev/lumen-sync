@@ -29,6 +29,8 @@ Lumen Sync gives web and native clients instant optimistic writes, offline mutat
 
 ## Documentation
 
+All of it is on [lumen-sync.studiocyf.app](https://lumen-sync.studiocyf.app), with a demo to try in the browser and [llms.txt](https://lumen-sync.studiocyf.app/llms.txt) for coding agents.
+
 - [Getting started](docs/getting-started.md): a shared, offline-capable task list with React.
 - [Shapes, identities, and permissions](docs/authorization.md): who receives and changes which rows.
 - [Deployment and operation](docs/operations.md): your own server or Cloudflare, backups, limits, and troubleshooting.

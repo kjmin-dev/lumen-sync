@@ -1,0 +1,74 @@
+name: Docs
+
+# Deploys apps/docs to Cloudflare. It does nothing until it is set up; see apps/docs/README.md,
+# which also has the command to deploy by hand.
+#
+# The token can replace any Worker in the account, and this repository is public. So nothing here
+# runs for pull requests, and the job that holds the token runs no code of the build: it installs
+# Wrangler as pinned in pnpm-lock.yaml and uploads the finished files. Actions are pinned to
+# commits, because tags can be moved.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - apps/docs/**
+      - docs/**
+      - packages/core/src/**
+      - packages/edge/src/**
+      - tools/deploy/**
+      - .github/workflows/docs.yml
+
+concurrency:
+  group: docs
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  MISE_AUTO_INSTALL: 'false'
+
+jobs:
+  build:
+    name: Build
+    if: github.event_name == 'workflow_dispatch' || vars.DOCS_DEPLOY == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
+        with:
+          install_args: node pnpm
+          cache: false
+      - run: mise run check:site
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: site
+          path: apps/docs/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  deploy:
+    name: Deploy
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: cloudflare
+      url: https://lumen-sync.studiocyf.app
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
+        with:
+          install_args: node pnpm
+          cache: false
+      - run: pnpm install --frozen-lockfile --ignore-scripts --filter @lumen-sync/deploy
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: site
+          path: apps/docs/dist
+      - run: pnpm deploy:docs
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

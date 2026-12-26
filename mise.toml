@@ -16,6 +16,7 @@ sources = [
   "pnpm-workspace.yaml",
   "packages/*/package.json",
   "apps/*/package.json",
+  "tools/*/package.json",
 ]
 outputs = { auto = true }
 
@@ -28,6 +29,11 @@ run = ["cargo fmt --all", "pnpm exec oxlint --fix", "pnpm exec oxfmt"]
 description = "Verify relative Markdown links and heading anchors"
 run = "node scripts/docs-links.mjs"
 
+[tasks."check:site"]
+description = "Build the documentation site and check its pages, links, and files for agents"
+depends = ["install"]
+run = ["pnpm --filter @lumen-sync/docs run build", "pnpm --filter @lumen-sync/docs run test"]
+
 [tasks."check:workflows"]
 description = "Validate GitHub Actions workflows with actionlint"
 run = "actionlint"
@@ -38,7 +44,7 @@ depends = ["install"]
 run = [
   "pnpm exec oxfmt --check",
   "pnpm exec oxlint --deny-warnings --report-unused-disable-directives-severity=error",
-  "pnpm --recursive --if-present run build",
+  "pnpm --filter '!@lumen-sync/docs' --if-present run build",
   "pnpm --recursive --if-present run typecheck",
   "pnpm exec vitest run",
   "node scripts/release.mjs check",
@@ -72,4 +78,4 @@ run = [
 
 [tasks.check]
 description = "Run every check enforced in CI"
-depends = ["check:docs", "check:workflows", "check:js", "check:rust", "check:e2e"]
+depends = ["check:docs", "check:site", "check:workflows", "check:js", "check:rust", "check:e2e"]
