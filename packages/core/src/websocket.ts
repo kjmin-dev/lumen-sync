@@ -120,6 +120,8 @@ export class WebSocketSyncClient {
   /** Highest mutation id sent on the current socket, under numbering `sentEpoch`. */
   private sentThrough = 0;
   private sentEpoch = 0;
+  /** `subscriptionEpoch` the current socket subscribed with. */
+  private subscribedEpoch = 0;
   /** Resyncs started since the last complete page. */
   private resyncStreak = 0;
   private lastInboundMs = 0;
@@ -215,6 +217,12 @@ export class WebSocketSyncClient {
       this.connect();
       return;
     }
+    if (this.socket && this.subscribedEpoch !== this.engine.subscriptionEpoch) {
+      // Pages in flight answer the old shape, so the new one gets a session of its own.
+      this.closeSocket(1000, 'shape changed');
+      this.connect();
+      return;
+    }
     this.flushPending();
   };
 
@@ -232,6 +240,7 @@ export class WebSocketSyncClient {
     this.socket = ws;
     this.sentThrough = 0;
     this.sentEpoch = this.engine.mutationEpoch;
+    this.subscribedEpoch = this.engine.subscriptionEpoch;
     // Events from a socket this client already replaced are ignored by identity.
     ws.addEventListener('open', () => {
       if (this.socket !== ws) return;
@@ -241,6 +250,7 @@ export class WebSocketSyncClient {
         kind: 'pullRequest',
         clientId: this.engine.clientId,
         sinceVersion: this.engine.pullCursor(),
+        shape: this.engine.shape,
       });
       for (const state of this.ownPresence.values()) this.send({ kind: 'presence', state });
       this.flushPending();
@@ -286,6 +296,7 @@ export class WebSocketSyncClient {
             hasMore: frame.hasMore,
             authorityId: frame.authorityId,
             compactedThrough: frame.compactedThrough,
+            viewId: frame.viewId,
           },
           this.now(),
         );
@@ -309,6 +320,7 @@ export class WebSocketSyncClient {
         this.update({ rttMs: Math.max(0, this.now() - frame.sentAtMs), rttAtMs: this.now() });
         return;
       case 'pushAck':
+        this.engine.reportRejections(frame.receipt.rejections);
         return;
       case 'error':
         this.recordError(frame.code, frame.message);

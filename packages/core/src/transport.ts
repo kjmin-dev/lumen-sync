@@ -1,4 +1,5 @@
 import type { PendingMutation, PullBundle, SyncEngine } from './engine.js';
+import type { Shape } from './shape.js';
 import { decodeFrame, encodeFrame, type PushReceipt, type SyncFrame } from './wire.js';
 
 /**
@@ -16,7 +17,8 @@ export interface SyncTransport {
     mutations: readonly PendingMutation[],
     authorityId: string | null,
   ): Promise<PushReceipt>;
-  pull(clientId: string, sinceVersion: number): Promise<PullBundle>;
+  /** `shape` limits the page to the rows it selects; `null` or absent takes every row. */
+  pull(clientId: string, sinceVersion: number, shape?: Shape | null): Promise<PullBundle>;
 }
 
 /** Host contract for Cloudflare Durable Objects / Edge SQLite coordinators. */
@@ -96,8 +98,12 @@ export class HttpSyncTransport implements SyncTransport {
     return reply.receipt;
   }
 
-  async pull(clientId: string, sinceVersion: number): Promise<PullBundle> {
-    const reply = await this.exchange({ kind: 'pullRequest', clientId, sinceVersion });
+  async pull(
+    clientId: string,
+    sinceVersion: number,
+    shape: Shape | null = null,
+  ): Promise<PullBundle> {
+    const reply = await this.exchange({ kind: 'pullRequest', clientId, sinceVersion, shape });
     if (reply.kind !== 'pullDelta') throw unexpected('pullDelta', reply);
     return {
       serverVersion: reply.serverVersion,
@@ -106,6 +112,7 @@ export class HttpSyncTransport implements SyncTransport {
       hasMore: reply.hasMore,
       authorityId: reply.authorityId,
       compactedThrough: reply.compactedThrough,
+      viewId: reply.viewId,
     };
   }
 
@@ -170,6 +177,7 @@ function addReceipts(total: PushReceipt | null, receipt: PushReceipt): PushRecei
     ...receipt,
     appliedCount: (total?.appliedCount ?? 0) + receipt.appliedCount,
     deduplicatedCount: (total?.deduplicatedCount ?? 0) + receipt.deduplicatedCount,
+    rejections: [...(total?.rejections ?? []), ...receipt.rejections],
   };
 }
 
@@ -202,10 +210,9 @@ async function pushBatches(
   const [batch, ...rest] = batches;
   if (!batch) return;
   const { engine } = round;
-  round.receipt = addReceipts(
-    round.receipt,
-    await round.transport.push(engine.clientId, batch, engine.authorityId),
-  );
+  const receipt = await round.transport.push(engine.clientId, batch, engine.authorityId);
+  round.receipt = addReceipts(round.receipt, receipt);
+  engine.reportRejections(receipt.rejections);
   await pushBatches(round, rest);
 }
 
@@ -223,8 +230,11 @@ function rejectionCode(error: unknown): string | null {
 async function pullAllPages(round: Round): Promise<PullBundle> {
   const { engine } = round;
   const since = engine.pullCursor();
-  const bundle = await round.transport.pull(engine.clientId, since);
+  const { subscriptionEpoch } = engine;
+  const bundle = await round.transport.pull(engine.clientId, since, engine.shape);
   round.pages += 1;
+  // `setShape` ran meanwhile: the page answers the old shape.
+  if (engine.subscriptionEpoch !== subscriptionEpoch) return pullAllPages(round);
   if (engine.rebase(bundle, round.now()) === 'resync') {
     countResync(round);
     return pullAllPages(round);

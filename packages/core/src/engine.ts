@@ -1,4 +1,6 @@
 import { HlcClock, type HlcTimestamp } from './hlc.js';
+import type { Shape } from './shape.js';
+import type { MutationRejection } from './wire.js';
 
 export type FieldValue = string | number | boolean | null;
 
@@ -42,6 +44,8 @@ export interface PullBundle {
   readonly authorityId?: string;
   /** Tombstones at or below this version may have been purged by the authority. */
   readonly compactedThrough?: number;
+  /** Identifies the set of rows the page was filtered to; a change starts a resync. */
+  readonly viewId?: string;
 }
 
 /**
@@ -52,8 +56,10 @@ export interface PullBundle {
  * - `authority`: it is talking to a different (or restored) authority. Its base and mutation ids
  *   belong to the old one, so pushes stop until the rebuild completes and pending mutations are
  *   renumbered after the new authority's watermark.
+ * - `view`: its shape or its read permissions changed, so the base holds rows it should not and
+ *   lacks rows it should. Its mutation ids stay valid and pushes continue.
  */
-export type ResyncReason = 'compacted' | 'authority';
+export type ResyncReason = 'compacted' | 'authority' | 'view';
 
 /**
  * Result of `rebase`. On `resync` the bundle was discarded and the base must be rebuilt: pull
@@ -90,6 +96,10 @@ export interface ReplicaMeta {
   readonly nextMutationId: number;
   /** Last clock the replica issued or observed; its `nodeId` is the replica's node id. */
   readonly clock: HlcTimestamp;
+  /** The rows it subscribes to; `null` for all it may read. */
+  readonly shape: Shape | null;
+  /** The authority's id for the set of rows the base was filtered to; empty when unfiltered. */
+  readonly viewId: string;
 }
 
 /** Everything needed to recreate a replica: its identity, base rows, and pending mutations. */
@@ -167,6 +177,7 @@ interface Resync {
   readonly staging: TableMap;
   cursor: number;
   authorityId: string | null;
+  viewId: string | null;
   horizon: number;
 }
 
@@ -233,6 +244,9 @@ export class SyncEngine {
   private serverVersion = 0;
   private authority: string | null = null;
   private compactedThrough = 0;
+  private subscription: Shape | null = null;
+  private viewId = '';
+  private subscriptions = 0;
   private resync: Resync | null = null;
   private epoch = 0;
   private online = true;
@@ -241,6 +255,8 @@ export class SyncEngine {
   private readonly snapshots = new Map<string, readonly Row[]>();
   private readonly dirtyTables = new Set<string>();
   private readonly listeners = new Set<() => void>();
+  private readonly rejectionListeners = new Set<(rejection: MutationRejection) => void>();
+  private reportedRejection = 0;
   /** Persistence: where changes go, and the change that made each pending mutation durable. */
   private sink: ChangeSink | null = null;
   private changeSeq = 0;
@@ -268,6 +284,8 @@ export class SyncEngine {
     engine.serverVersion = state.serverVersion;
     engine.authority = state.authorityId;
     engine.compactedThrough = state.compactedThrough;
+    engine.subscription = state.shape;
+    engine.viewId = state.viewId;
     engine.recomputeProjection();
     engine.statusSnapshot = engine.computeStatus();
     return engine;
@@ -279,6 +297,52 @@ export class SyncEngine {
       this.listeners.delete(listener);
     };
   };
+
+  /**
+   * Calls `listener` for each mutation the authority's policy refused. The optimistic copy goes
+   * with the next complete pull; mutations queued behind it are not affected. After a restart the
+   * same rejection may be reported once more.
+   */
+  onRejected = (listener: (rejection: MutationRejection) => void): (() => void) => {
+    this.rejectionListeners.add(listener);
+    return () => {
+      this.rejectionListeners.delete(listener);
+    };
+  };
+
+  /** For transports: reports the rejections of a push receipt, each one once. */
+  reportRejections(rejections: readonly MutationRejection[]): void {
+    for (const rejection of rejections) {
+      if (rejection.mutationId <= this.reportedRejection) continue;
+      this.reportedRejection = rejection.mutationId;
+      for (const listener of this.rejectionListeners) listener(rejection);
+    }
+  }
+
+  /** The rows this replica subscribes to; `null` for all it may read. */
+  get shape(): Shape | null {
+    return this.subscription;
+  }
+
+  /** Incremented by every `setShape` that changed the shape. */
+  get subscriptionEpoch(): number {
+    return this.subscriptions;
+  }
+
+  /**
+   * Subscribes to other rows. The base is rebuilt from version 0 (a `view` resync), and queries
+   * show the old rows until it is complete. Pending mutations are kept, inside the shape or not.
+   */
+  setShape(shape: Shape | null): void {
+    if (JSON.stringify(shape) === JSON.stringify(this.subscription)) return;
+    this.subscription = shape === null ? null : structuredClone(shape);
+    this.subscriptions += 1;
+    // A replica that never pulled has nothing to rebuild.
+    if (this.serverVersion !== 0 || this.resync) this.beginResync('view');
+    else this.emit();
+    // Saved right away: after a restart the old base must not pass for one of the new shape.
+    this.recordReplace();
+  }
 
   setOnline(online: boolean): void {
     if (this.online === online) return;
@@ -313,6 +377,7 @@ export class SyncEngine {
       staging: new Map(),
       cursor: 0,
       authorityId: null,
+      viewId: null,
       horizon: 0,
     };
     this.emit();
@@ -432,6 +497,10 @@ export class SyncEngine {
       this.beginResync('authority');
       return 'resync';
     }
+    if (bundle.viewId !== undefined && this.serverVersion !== 0 && bundle.viewId !== this.viewId) {
+      this.beginResync('view');
+      return 'resync';
+    }
     // A page whose `since` is behind the horizon may lack purged deletes, unless the replica
     // already saw that horizon (its whole base was read after the purge).
     if (
@@ -454,6 +523,7 @@ export class SyncEngine {
       this.clock.observeAuthoritative(rec.hlc, receivedAtMs);
     }
     if (bundle.authorityId !== undefined) this.authority = bundle.authorityId;
+    if (bundle.viewId !== undefined) this.viewId = bundle.viewId;
     this.compactedThrough = Math.max(this.compactedThrough, horizon);
     if (bundle.hasMore !== true) this.acknowledge(bundle.lastMutationId, receivedAtMs);
     this.serverVersion = Math.max(this.serverVersion, bundle.serverVersion);
@@ -490,10 +560,27 @@ export class SyncEngine {
     const fresh = freshRecords(bundle, r.cursor);
     const horizon = bundle.compactedThrough ?? 0;
     if (bundle.authorityId !== undefined) {
+      if (
+        r.reason !== 'authority' &&
+        this.authority !== null &&
+        bundle.authorityId !== this.authority
+      ) {
+        // Replaced while the base was being rebuilt for another reason: the queue needs new ids.
+        this.beginResync('authority');
+        return 'resync';
+      }
       if (r.authorityId === null) {
         r.authorityId = bundle.authorityId;
       } else if (r.authorityId !== bundle.authorityId) {
         this.beginResync('authority');
+        return 'resync';
+      }
+    }
+    if (bundle.viewId !== undefined) {
+      if (r.viewId === null) {
+        r.viewId = bundle.viewId;
+      } else if (r.viewId !== bundle.viewId) {
+        this.beginResync(r.reason);
         return 'resync';
       }
     }
@@ -515,6 +602,7 @@ export class SyncEngine {
     this.baseTables = r.staging;
     this.serverVersion = r.cursor;
     this.authority = r.authorityId ?? this.authority;
+    this.viewId = r.viewId ?? this.viewId;
     this.compactedThrough = r.horizon;
     if (r.reason === 'authority') {
       // The new authority knows nothing of the old ids: renumber after its watermark for this
@@ -526,6 +614,7 @@ export class SyncEngine {
       this.ackedMutationId = watermark;
       this.nextMutationId = watermark + this.pending.length + 1;
       this.epoch += 1;
+      this.reportedRejection = watermark;
     } else {
       this.acknowledge(bundle.lastMutationId, receivedAtMs);
     }
@@ -559,6 +648,8 @@ export class SyncEngine {
       ackedMutationId: this.ackedMutationId,
       nextMutationId: this.nextMutationId,
       clock: this.clock.snapshot(),
+      shape: this.subscription,
+      viewId: this.viewId,
     };
   }
 

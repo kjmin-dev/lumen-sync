@@ -26,6 +26,13 @@ export {
 } from './persistence.js';
 export { type PeerPresence, PresenceRoom } from './presence.js';
 export {
+  type Shape,
+  type ShapeCondition,
+  shapeMatches,
+  type ShapeOp,
+  type TableShape,
+} from './shape.js';
+export {
   decodeFrame,
   encodeFrame,
   FRAME_HEADER_LEN,
@@ -33,6 +40,8 @@ export {
   FRAME_TAGS,
   FRAME_VERSION,
   FrameDecodeError,
+  type MutationRejection,
+  parseShape,
   type PresenceState,
   type PushReceipt,
   type SyncFrame,
