@@ -16,10 +16,15 @@
 | -------------------------- | -------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
 | `crates/lumen-sync-core`   | Rust 1.100, SQLite WAL                             | HLC 시계, `LS` 바이너리 프레임 코덱, 멱등성 워터마크 기반 `SqliteAuthorityEngine`                  |
 | `crates/lumen-sync-server` | Rust 1.100, Hyper, Tokio                           | 독립 실행형 동기화 데몬 (`lumen-sync-server`, HTTP `/v1/sync` · WebSocket `/v1/ws`)                |
+| `crates/lumen-sync-client` | Rust 1.100, Tokio, rustls                          | 네이티브 replica: 낙관적 `SyncEngine`, 상태 기계로 분리된 WebSocket 세션, 소켓 스레드              |
+| `crates/lumen-sync-gpui`   | Rust 1.100, GPUI                                   | `@xds` 등 GPUI 데스크톱 앱용 `SyncStore`·`Query` 엔티티                                            |
 | `packages/core`            | TypeScript 7.1 (`tsrs`)                            | `@lumen-sync/core` 낙관적 `SyncEngine`, 리베이스 상태 머신, `PresenceRoom`, HTTP·WebSocket 전송    |
 | `packages/edge`            | Cloudflare Workers, Durable Objects SQLite, D1     | `@lumen-sync/edge` Hibernation-safe WebSocket Presence 지원 `EdgeSyncCoordinator` 및 `D1Authority` |
 | `packages/opfs`            | SQLite WASM, OPFS, Web Worker                      | `@lumen-sync/opfs` 브라우저 영속화: 탭을 닫거나 새로고침해도 replica와 오프라인 큐 유지            |
 | `packages/react`           | React 19, TypeScript 7.1                           | `@lumen-sync/react` 훅 (`SyncProvider`, `useQuery`, `useMutate`, `useSyncStatus`)                  |
+| `packages/solid`           | Solid 2, TypeScript 7.1                            | `@lumen-sync/solid`: 같은 API를 accessor로 제공                                                    |
+| `packages/vue`             | Vue 3.5, TypeScript 7.1                            | `@lumen-sync/vue`: 같은 API를 shallow ref로 제공                                                   |
+| `packages/svelte`          | Svelte 5, TypeScript 7.1                           | `@lumen-sync/svelte`: 같은 API를 `{ current }` 값으로 제공                                         |
 | `apps/console`             | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core` | 분할 화면 네트워크 파티션 · 리베이스 시뮬레이션 콘솔                                               |
 
 ## 시작하기
@@ -46,6 +51,19 @@ LUMEN_SYNC_AUTH_TOKEN=change-me-to-a-long-random-token \
   cargo run -p lumen-sync-server -- --db lumen-sync.db --listen 0.0.0.0:4480 \
   --cors-origin https://app.example
 ```
+
+## 프레임워크 바인딩
+
+React, Solid, Vue, Svelte 바인딩은 provider 아래에서 같은 API(`useQuery`, `useMutate`, `useSyncStatus`, `useConnection`, `useSyncEngine`)를 씁니다. `tasks`를 읽는 컴포넌트는 다른 테이블에 쓰거나, replica 상태가 바뀌거나, 이미 화면에 있는 행을 서버가 확정해도 다시 렌더링되지 않습니다. 네 프레임워크 모두 [하나의 공용 테스트](packages/core/test/bindings.suite.ts)로 이를 검증합니다.
+
+| 프레임워크 | 엔진 제공                                                             | 행 읽기                                          |
+| ---------- | --------------------------------------------------------------------- | ------------------------------------------------ |
+| React 19   | `<SyncProvider engine={engine}>`                                      | `const rows = useQuery('tasks')`                 |
+| Solid 2    | `<SyncProvider engine={engine}>`                                      | `const rows = useQuery('tasks')`, `rows()`       |
+| Vue 3.5    | `provideSyncEngine(engine)` 또는 `app.provide(syncEngineKey, engine)` | `const rows = useQuery('tasks')`, `rows.value`   |
+| Svelte 5   | `provideSyncEngine(engine)`                                           | `const rows = useQuery('tasks')`, `rows.current` |
+
+GPUI 데스크톱 앱은 `lumen-sync-gpui`를 씁니다. `store.query("tasks", cx)`가 돌려주는 엔티티는 그 테이블의 행이 바뀔 때만 알림을 보냅니다. 네이티브 replica는 메모리에만 있으므로, 앱을 종료할 때 큐에 남아 있던 변경은 사라집니다.
 
 ## 영속화
 

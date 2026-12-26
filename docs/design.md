@@ -155,6 +155,22 @@ Given base state $B_v$ at `serverVersion` $v$ and pending local queue $P = [m_1,
 
 An in-memory `SyncEngine` restarts its mutation ids at 1, so each instance needs a `clientId` the authority has not seen. A persisted replica keeps its `clientId`, ids, and clock across restarts.
 
+### UI bindings
+
+Every binding rests on one guarantee: a query returns the same snapshot reference until the table's visible content changes. `subscribe` itself fires on every engine change, so each binding compares references before it notifies its framework:
+
+| Binding              | Mechanism                                                                                                    |
+| -------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `@lumen-sync/react`  | `useSyncExternalStore`                                                                                       |
+| `@lumen-sync/solid`  | A signal with the default `===` check, written from an effect's subscription                                 |
+| `@lumen-sync/vue`    | A `shallowRef`, written from a sync watcher (the one kind Vue also stops after a server render)              |
+| `@lumen-sync/svelte` | `createSubscriber`, whose `update` re-runs readers unconditionally, so the binding drops unchanged snapshots |
+| `lumen-sync-gpui`    | One `Entity<Query>` per table, notified when `Arc::ptr_eq` fails                                             |
+
+`packages/core/test/bindings.suite.ts` runs the same checks on compiled components in the four web frameworks: 1,000 writes to another table, flushed one by one, render an unchanged query zero more times.
+
+`lumen-sync-client` implements this section in Rust for native apps. Its `Session` holds the WebSocket client's rules (§4) without sockets or timers: it takes events and returns actions, and a background thread carries them out. It has no `ReplicaStore`, so its replicas live in memory.
+
 ### Replica persistence
 
 `SyncEngine.persistTo(sink)` reports every state change as a `ReplicaChange`, with a sequence number:

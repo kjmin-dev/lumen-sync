@@ -25,15 +25,34 @@ function wsUrlOf(base: string): string {
   return `${base.replace(/^http/, 'ws')}/v1/ws`;
 }
 
-function nextFrame(ws: WebSocket, timeoutMs = 5_000): Promise<SyncFrame> {
+/**
+ * Frames received per socket. One listener is attached before the socket opens and queues every
+ * message: two frames that arrive in one TCP chunk are dispatched back to back, so a listener
+ * attached per awaited frame would miss the second one.
+ */
+interface Inbox {
+  readonly frames: SyncFrame[];
+  wake: (() => void) | null;
+}
+const inboxes = new WeakMap<WebSocket, Inbox>();
+
+function nextFrame(ws: WebSocket, timeoutMs = 4_000): Promise<SyncFrame> {
+  const inbox = inboxes.get(ws);
+  if (!inbox) throw new Error('open the socket with openWs');
+  const queued = inbox.frames.shift();
+  if (queued) return Promise.resolve(queued);
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('timed out waiting for WS frame')), timeoutMs);
-    const onMessage = (event: MessageEvent) => {
+    const timer = setTimeout(() => {
+      inbox.wake = null;
+      reject(new Error('timed out waiting for WS frame'));
+    }, timeoutMs);
+    inbox.wake = () => {
+      const frame = inbox.frames.shift();
+      if (!frame) return;
       clearTimeout(timer);
-      ws.removeEventListener('message', onMessage);
-      resolve(decodeFrame(new Uint8Array(event.data as ArrayBuffer)));
+      inbox.wake = null;
+      resolve(frame);
     };
-    ws.addEventListener('message', onMessage);
   });
 }
 
@@ -41,6 +60,12 @@ function openWs(url: string, protocols: string[] = [WS_PROTOCOL]): Promise<WebSo
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(url, protocols);
     ws.binaryType = 'arraybuffer';
+    const inbox: Inbox = { frames: [], wake: null };
+    inboxes.set(ws, inbox);
+    ws.addEventListener('message', (event: MessageEvent<ArrayBuffer>) => {
+      inbox.frames.push(decodeFrame(new Uint8Array(event.data)));
+      inbox.wake?.();
+    });
     ws.addEventListener('open', () => resolve(ws), { once: true });
     ws.addEventListener('error', () => reject(new Error('WebSocket failed to open')), {
       once: true,
